@@ -1,4 +1,4 @@
-# libva-sprd-vsp (`sprd_vsp_drv_video.so`)
+# p30-libva-sprd-vsp (`sprd_vsp_drv_video.so`, package `libva-sprd-vsp`)
 
 Standalone, open-source (MIT) VA-API (`libva`) hardware video decode driver for UNISOC UMS9230 (T606) VSP IP20 on mainline Linux (`/dev/sprd_vsp`), targeting Teclast P30 (P5Y6) and compatible devices.
 
@@ -165,7 +165,7 @@ python3 tests/p30_browser_vaapi_test.py
 ## Project Layout
 
 ```text
-libva-sprd-vsp/
+p30-libva-sprd-vsp/
 ├── meson.build
 ├── meson_options.txt
 ├── PROGRESS.md

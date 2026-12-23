@@ -1,4 +1,4 @@
-# libva-sprd-vsp Progress
+# p30-libva-sprd-vsp Progress
 
 Standalone VA-API (`libva`) hardware video decode driver (`sprd_vsp_drv_video.so`) for Teclast P30 (UNISOC UMS9230 / T606, VSP IP20).
 

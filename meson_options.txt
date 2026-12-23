@@ -1,0 +1,23 @@
+option('driver_dir',
+  type : 'string',
+  value : '',
+  description : 'Override VA-API driver install directory (defaults to libva pkg-config driverdir)',
+)
+
+option('install_symlinks',
+  type : 'boolean',
+  value : true,
+  description : 'Install sprd_drv_video.so and panfrost_drv_video.so symlinks pointing to sprd_vsp_drv_video.so',
+)
+
+option('build_driver',
+  type : 'boolean',
+  value : true,
+  description : 'Build sprd_vsp_drv_video.so (requires libva headers)',
+)
+
+option('build_tests',
+  type : 'boolean',
+  value : true,
+  description : 'Build host unit tests',
+)

@@ -1,0 +1,197 @@
+# libva-sprd-vsp (`sprd_vsp_drv_video.so`)
+
+Standalone, open-source (MIT) VA-API (`libva`) hardware video decode driver for UNISOC UMS9230 (T606) VSP IP20 on mainline Linux (`/dev/sprd_vsp`), targeting Teclast P30 (P5Y6) and compatible devices.
+
+Requires a mainline kernel exposing `/dev/sprd_vsp`, the VSP IOMMU domain and `/dev/dma_heap/system-uncached` (see the companion kernel patch series). The non-free vendor codec libraries are **not** included in this repository; you must provide them from your own device firmware.
+
+## Features
+
+- **H.264 / AVC decode** (`VAProfileH264ConstrainedBaseline`, `VAProfileH264Main`, `VAProfileH264High`) via VA-API stateless-to-Annex-B SPS/PPS reconstruction (`src/h264_bitstream.c`) and UNISOC VSP IP20 backend (`src/vsp_backend.c`).
+- **HEVC / H.265 Main decode** (`VAProfileHEVCMain`) via VPS/SPS/PPS reconstruction (`src/hevc_bitstream.c`). Only streams that code their short-term reference picture set inline in each slice header are reconstructible — VA-API does not expose RPS contents, so an SPS-carried RPS is rejected with `VA_STATUS_ERROR_UNSUPPORTED_PROFILE` instead of decoding garbage. Output geometry follows the stream's CTB size (16/32/64), not a fixed 64.
+- **VP8 decode** (`VAProfileVP8Version0_3`) and **VP9 Profile 0** (`VAProfileVP9Profile0`) as whole-frame submissions to `libomx_vpxdec_hw_sprd.so` / `libomx_vp9dec_hw_sprd.so`. The frontend rebuilds the VP8 uncompressed frame tag that FFmpeg strips and derives `first_part_size` from the token-partition sizes.
+- All four codecs are advertised automatically whenever their vendor `.so` plus `libp30.so` are present; no `P30_VSP_ENABLE_WIP` is needed any more.
+- **Zero-copy NV12 DMA-BUF output**: surfaces are allocated directly from `/dev/dma_heap/system-uncached` (with fallback to `/dev/dma_heap/system`), mapped into `/dev/sprd_vsp` IOVA (`[0x20000000, 0x30000000)`), and exported via `vaExportSurfaceHandle(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)` as linear `DRM_FORMAT_NV12` (both composed 1-layer and separate 2-layer `R8` + `GR88` modes) for Panfrost / Wayland zero-copy presentation.
+- **CPU readback fallback**: implements `vaDeriveImage` / `vaGetImage` (`VA_FOURCC_NV12`) for tools such as `ffmpeg -hwaccel vaapi ... -f null -`.
+- **Runtime vendor codec probing**: probes `$P30_VSP_LIB_DIR` (default `/usr/lib/p30/vsp`) at `vaInitialize()` time for `libp30.so` and `libomx_*dec_hw_sprd.so`; each codec is advertised only when its own library is present.
+- **Multi-minor ABI exports**: exports `VA_DRIVER_INIT_FUNC` along with ABI-compatible entry points for VA-API 1.14, 1.17, 1.18, 1.20, and 1.22.
+
+## Runtime Prerequisites on Target Device
+
+1. Mainline Linux kernel with `/dev/sprd_vsp` (IP20), `sprd-iommu` VAU, and `/dev/dma_heap/system-uncached` (or `/dev/dma_heap/system`).
+2. Prepared vendor userspace runtime in `/usr/lib/p30/vsp` (or custom path via `P30_VSP_LIB_DIR`):
+   - `libp30.so` (glibc compatibility bridge)
+   - `libomx_avcdec_hw_sprd.so` (patched to `0xc000` MMIO window)
+   - `libomx_hevcdec_hw_sprd.so` (patched to `0xc000` MMIO window) for HEVC Main
+   - Optional future codecs: `libomx_vpxdec_hw_sprd.so`, `libomx_vp9dec_hw_sprd.so`
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `LIBVA_DRIVER_NAME` | auto | Optional override. The driver is normally found automatically through the installed `panfrost_drv_video.so` / `sprd_drv_video.so` symlinks (libva derives the name from the DRM driver on the render node). |
+| `P30_VSP_LIB_DIR` | `/usr/lib/p30/vsp` | Directory containing `libp30.so` and `libomx_*dec_hw_sprd.so`. |
+| `P30_VSP_DEBUG` | `1` | Log verbosity (`0` = silent, `1` = errors/warnings, `2` = verbose NAL/IOVA trace). |
+| `P30_VSP_ENABLE_WIP` | `0` | Legacy gate, now unused: all four codecs advertise on library presence alone. |
+
+## Build & Install
+
+### Debian / Ubuntu (aarch64 native)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential meson ninja-build pkg-config libva-dev libdrm-dev linux-libc-dev vainfo
+
+meson setup build --prefix=/usr --buildtype=release
+meson compile -C build
+meson test -C build --print-errorlogs
+sudo meson install -C build
+```
+
+This installs `sprd_vsp_drv_video.so` (and optional symlinks `sprd_drv_video.so`, `panfrost_drv_video.so`) into `/usr/lib/aarch64-linux-gnu/dri/`.
+
+### Arch Linux ARM (aarch64 native)
+
+```bash
+sudo pacman -S --needed base-devel meson ninja pkgconf libva libva-utils linux-api-headers
+
+meson setup build --prefix=/usr --buildtype=release
+meson compile -C build
+meson test -C build --print-errorlogs
+sudo meson install -C build
+```
+
+Or package with the included `packaging/arch/PKGBUILD`:
+
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+### Fedora (aarch64 native)
+
+```bash
+sudo dnf install -y gcc meson ninja-build pkgconf-pkg-config libva-devel libva-utils kernel-headers
+
+meson setup build --prefix=/usr --buildtype=release
+meson compile -C build
+meson test -C build --print-errorlogs
+sudo meson install -C build
+```
+
+A packaging stub is provided in `packaging/fedora/libva-sprd-vsp.spec`.
+
+### Host Unit Tests Only (no `libva` headers required)
+
+```bash
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DH264_BITSTREAM_STANDALONE \
+    -Isrc src/h264_bitstream.c tests/test_h264_bitstream.c -o test_h264_bitstream
+./test_h264_bitstream
+
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -Isrc src/hevc_bitstream.c tests/test_hevc_bitstream.c -o test_hevc_bitstream
+./test_hevc_bitstream
+```
+
+## Packaging
+
+This repository contains the MIT-licensed driver sources and packaging recipes:
+
+| Path | Contents |
+|---|---|
+| `packaging/arch/PKGBUILD` | Arch Linux ARM package (`libva-sprd-vsp`) |
+| `packaging/fedora/libva-sprd-vsp.spec` | Fedora package spec |
+| `PROGRESS.md` | Development and verification log |
+
+The non-free vendor runtime (`libp30.so` and the four `libomx_*dec_hw_sprd.so`
+libraries) is intentionally **not** part of this repository. The companion
+`p30-mainline` repository holds a local packaging helper (`pack_vaapi.py`) that
+can combine a built driver with vendor libraries installed from your own device
+backup; never redistribute those vendor binaries.
+
+## Browser and player configuration
+
+Hardware decode needs `/dev/sprd_vsp` and `/dev/dma_heap/*` to be accessible to
+the desktop user; the companion `p30-mainline` repository ships a udev rule
+granting `root:video 0660`. Beyond that:
+
+- **Chrome / Chromium**: works with no flags and no environment variables —
+  `VaapiVideoDecoder` for H.264, VP9 and HEVC at 720p and 1080p.
+- **Firefox ESR**: the RDD sandbox only whitelists `/dev/dri` and denies
+  `/dev/dma_heap/*`, so hardware decode needs the RDD sandbox off (same
+  requirement as `nvidia-vaapi-driver`). The `p30-mainline` board package ships
+  `/usr/local/bin/firefox-esr` (wrapper exporting `MOZ_DISABLE_RDD_SANDBOX=1`),
+  an overridden desktop entry, `/etc/environment.d/90-p30-video.conf`, and
+  `/etc/firefox-esr/policies/policies.json` with the VA-API prefs.
+- **mpv**: `/etc/mpv/mpv.conf` sets `hwdec=auto-safe`, `gpu-api=opengl`,
+  `profile=fast` and `vd-lavc-film-grain=gpu`. `gpu-api=opengl` matters because
+  Mesa ships the `llvmpipe` Vulkan ICD on this image; leaving the default makes
+  mpv pick software Vulkan and drop most 1080p AV1 frames.
+
+### AV1
+
+VSP IP20 has no AV1 decode block and Mali-G57 has no video decode engine, so AV1
+stays on the 8-core `libdav1d` `neon_dotprod` path. Measured on device: full
+1080p AV1 decode takes 11.3 ms/frame (89 fps), while a single Mali-G57 compute
+kernel for AV1 CDEF alone costs 71 ms. `av1-gpu-exp/` holds the Phase 0
+experiment that established this; it is not part of the driver.
+
+## Verification on Device
+
+```bash
+# 1. Inspect advertised profiles (no environment variables needed)
+vainfo --display drm --device /dev/dri/renderD128
+
+# 2. Headless hardware decode test via FFmpeg
+ffmpeg -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 \
+    -i sample_1080p.mp4 -f null -
+
+# 3. Zero-copy Wayland / Panfrost playback via mpv
+mpv --hwdec=vaapi sample_1080p.mp4
+```
+
+Two suites live in `tests/` and run entirely on the device:
+
+```bash
+# 8 gates / 35 checks: 4-codec matrix, GOP & B-frame structures, HEVC CTB
+# alignment, dynamic resolution, MV-ring soak, throughput, concurrency,
+# session lifecycle, mpv zero-copy.
+bash tests/p30_vaapi_suite.sh
+
+# Chrome + Firefox acceptance: CDP decoder name, canvas pixel readback and
+# the sprd-vsp hardware IRQ counter per codec.
+python3 tests/p30_browser_vaapi_test.py
+```
+
+## Project Layout
+
+```text
+libva-sprd-vsp/
+├── meson.build
+├── meson_options.txt
+├── PROGRESS.md
+├── README.md
+├── LICENSE
+├── src/
+│   ├── vsp_drv.h           # VA-API driver context, object tables, codec caps
+│   ├── vsp_drv.c           # VA-API vtable, DMA-BUF surfaces, DRM PRIME 2 export
+│   ├── h264_bitstream.h    # Stateless -> Annex-B SPS/PPS/slice reconstructor API
+│   ├── h264_bitstream.c    # Exp-Golomb bitwriter, EPB, SPS/PPS & slice assembly
+│   ├── hevc_bitstream.h    # Stateless -> Annex-B VPS/SPS/PPS reconstructor API
+│   ├── hevc_bitstream.c    # HEVC bitwriter, 2-byte NAL header, PTL, VPS/SPS/PPS
+│   ├── vsp_backend.h       # UNISOC VSP IP20 backend API (libva-independent)
+│   └── vsp_backend.c       # /dev/sprd_vsp IOVA, DMA heap, dlopen & codec-generic decode
+├── tests/
+│   ├── test_h264_bitstream.c
+│   ├── test_hevc_bitstream.c
+│   ├── p30_vaapi_suite.sh      # 8-gate / 35-check on-device acceptance
+│   └── p30_browser_vaapi_test.py  # Chrome & Firefox VA-API acceptance
+├── av1-gpu-exp/                # Phase 0 AV1 GPU-compute feasibility study
+└── packaging/
+    ├── arch/PKGBUILD
+    └── fedora/libva-sprd-vsp.spec
+```
+
+## License
+
+The driver, tests and AV1 experiment sources are released under the MIT
+License; see `LICENSE` and the SPDX headers in each source file.

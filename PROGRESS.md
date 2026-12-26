@@ -519,7 +519,8 @@ back to software silently. `security.sandbox.rdd.level=0` in `policies.json` did
   on `Mali-G57 (Panfrost)`; 1080p30 AV1 drops 2 of 120 frames.
 - Chrome still decodes without flags after the package installs.
 
+## Arch Linux ARM browser verification (2026-12-26)
 
+On the P30 with the same VSP backend, Chromium 159.0.8154.112 used software decoders even with the VA-API feature flags. Google Chrome ARM64 159.0.8154.112 in a separate profile selected VaapiVideoDecoder. Default 1080p runs produced valid video pixels and +116 VSP interrupts for H.264 and +496 for VP9. HEVC Main passed at 720p. VP8 used VpxVideoDecoder.
 
-
-
+Run `python tests/p30_browser_vaapi_test.py --only chrome --chrome /usr/bin/google-chrome-stable` inside the Wayland session. The added WebCodecs probe stops playback before checking prefer-hardware. H.264, VP8 and VP9 encoding reported unsupported, including a separate AcceleratedVideoEncoder trial. The driver exposes VAEntrypointVLD only. Browser switches cannot supply the missing VA encoding backend.

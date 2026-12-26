@@ -429,6 +429,39 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
                 f"px_ok={px.get('ok')} (colors={px.get('distinct', 0)}) "
                 f"vsp_irq=+{irq_delta:<4d} err={val.get('err')}"
             )
+        # Prefer-hardware is a WebCodecs hint, not evidence of VSP activity.
+        # Stop playback first so decoding cannot inflate the encoder IRQ count.
+        cdp.call("Runtime.evaluate", {"expression":
+            "document.querySelectorAll('video').forEach(v => {v.pause(); v.removeAttribute('src'); v.load()})"})
+        cdp.pump(0.6)
+        for codec in ("avc1.42001f", "vp8", "vp09.00.10.08"):
+            irq0 = read_vsp_irqs()
+            probe = cdp.call("Runtime.evaluate", {
+                "awaitPromise": True, "returnByValue": True,
+                "expression": """(async codec => {
+                    const cfg = {codec, width:640, height:360, framerate:30,
+                        bitrate:800000, hardwareAcceleration:'prefer-hardware'};
+                    let chunks=0, error='', enc;
+                    try {
+                        if (!(await VideoEncoder.isConfigSupported(cfg)).supported)
+                            return 'unsupported';
+                        const canvas = new OffscreenCanvas(640,360);
+                        const ctx = canvas.getContext('2d');
+                        enc = new VideoEncoder({output:()=>chunks++, error:e=>error=e.message});
+                        enc.configure(cfg);
+                        for (let i=0; i<12; i++) {
+                            ctx.fillRect(i*15,10,50,80);
+                            const frame = new VideoFrame(canvas,{timestamp:i*33333});
+                            try { enc.encode(frame); } finally { frame.close(); }
+                        }
+                        await enc.flush();
+                        return error || chunks;
+                    } catch(e) {return error || e.message;}
+                    finally {if (enc && enc.state !== 'closed') enc.close();}
+                })(""" + json.dumps(codec) + ")"
+            })
+            result = probe.get("result", {}).get("result", {}).get("value")
+            print(f"  WebCodecs {codec} prefer-hardware: {result}, vsp_irq=+{read_vsp_irqs()-irq0}")
         cdp.close()
     finally:
         proc.terminate()

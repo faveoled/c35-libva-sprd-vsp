@@ -97,4 +97,9 @@ void vsp_hw_destroy(struct vsp_hw_session *session);
 int vsp_backend_dmabuf_alloc(size_t size, int *out_fd, bool *out_uncached);
 int vsp_backend_dmabuf_sync(int fd, uint64_t flags);
 
+struct vsp_encoder;
+void vsp_enc_destroy(struct vsp_encoder *);
+int vsp_enc_frame(struct vsp_encoder **, unsigned, unsigned, const uint8_t *,
+                  unsigned, unsigned, size_t, uint8_t *, size_t, unsigned, unsigned, bool);
+
 #endif /* VSP_BACKEND_H */

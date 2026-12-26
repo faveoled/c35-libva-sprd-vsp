@@ -1404,3 +1404,153 @@ void vsp_hw_destroy(struct vsp_hw_session *s)
 
 	free(s);
 }
+
+/* P5Y6 AVC encoder, pinned 64-bit OMX ABI. One hardware session per
+ * context. Stage NV12 so external surfaces never supply device addresses. */
+struct vsp_encoder {
+	struct vsp_hw_session dma;
+	struct vsp_dma_buf stream, workspace, input;
+	void *compat, *lib, *mem;
+	uint64_t handle[32], desc[5], streams[128];
+	int (*release)(void *);
+	int (*header)(void *, void *, int);
+	int (*encode)(void *, void *, void *);
+	unsigned count, width, height;
+	bool ready;
+};
+
+static int enc_alloc(void *opaque, unsigned bytes, uint64_t *dst)
+{
+	struct vsp_encoder *e = opaque;
+	if (bytes > e->workspace.size)
+		return -1;
+	dst[0] = (uintptr_t)e->workspace.virt;
+	dst[1] = e->workspace.iova;
+	dst[2] = e->workspace.size;
+	return 0;
+}
+
+void vsp_enc_destroy(struct vsp_encoder *e)
+{
+	if (!e)
+		return;
+	vsp_dma_buf_unmap_vsp(&e->dma, &e->input);
+	vsp_dma_buf_unmap_vsp(&e->dma, &e->stream);
+	vsp_dma_buf_unmap_vsp(&e->dma, &e->workspace);
+	if (e->ready)
+		e->release(e->handle);
+	vsp_dma_buf_close(&e->input);
+	vsp_dma_buf_close(&e->stream);
+	vsp_dma_buf_close(&e->workspace);
+	if (e->lib)
+		dlclose(e->lib);
+	if (e->compat)
+		dlclose(e->compat);
+	free(e->mem);
+	free(e);
+}
+
+static struct vsp_encoder *enc_open(unsigned w, unsigned h, unsigned rate, unsigned fps)
+{
+	struct vsp_encoder *e = calloc(1, sizeof(*e));
+	if (!e)
+		return NULL;
+	e->input.fd = e->stream.fd = e->workspace.fd = e->dma.vsp_fd = -1;
+	e->mem = calloc(1, 2 << 20);
+	e->compat = dlopen("/usr/lib/p30/vsp/libp30.so", RTLD_NOW | RTLD_GLOBAL);
+	e->lib = dlopen("/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", RTLD_NOW | RTLD_LOCAL);
+	if (!e->compat || !e->lib || !e->mem)
+		goto fail;
+	int (*pre)(void *, void *) = dlsym(e->lib, "H264EncPreInit");
+	int (*init)(void *, void *, void *, void *) = dlsym(e->lib, "H264EncInit");
+	int (*set)(void *, void *) = dlsym(e->lib, "H264EncSetConf");
+	e->release = dlsym(e->lib, "H264EncRelease");
+	e->header = dlsym(e->lib, "H264EncGenHeader");
+	e->encode = dlsym(e->lib, "H264EncStrmEncode");
+	e->desc[0] = (uintptr_t)e->mem;
+	e->desc[2] = 2 << 20;
+	if (!pre || !init || !set || !e->release || !e->header || !e->encode ||
+	    pre(e->handle, e->desc))
+		goto fail;
+	e->ready = true;
+	e->width = w;
+	e->height = h;
+	int *state = e->mem;
+	e->dma.vsp_fd = state[2];
+	if (state[5] != 20 || e->dma.vsp_fd < 0 ||
+	    vsp_dma_buf_init(&e->dma, &e->stream, 4 << 20) ||
+	    vsp_dma_buf_init(&e->dma, &e->workspace, 4 << 20) ||
+	    vsp_dma_buf_init(&e->dma, &e->input, 4 << 20))
+		goto fail;
+	e->handle[1] = (uintptr_t)e;
+	e->handle[6] = (uintptr_t)enc_alloc;
+	e->streams[0] = (uintptr_t)e->stream.virt;
+	e->streams[32] = e->stream.iova;
+	e->streams[64] = e->stream.size;
+	unsigned info[32] = { w, h, w, h, 0, 0, 2 };
+	unsigned options[16] = {0};
+	unsigned conf[32] = { 1, rate, fps, 29, 0, 25, 27, [16] = 10, 40, 10, 40 };
+	if (init(e->handle, e->streams, info, options) || set(e->handle, conf))
+		goto fail;
+	return e;
+fail:
+	vsp_enc_destroy(e);
+	return NULL;
+}
+
+int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
+		  const uint8_t *src, unsigned stride, unsigned uv, size_t size,
+		  uint8_t *dst, size_t cap, unsigned rate, unsigned fps, bool idr)
+{
+	if (!src || !dst || w < 160 || h < 96 || w > 1280 || h > 720 ||
+	    (w & 1) || (h & 1) || stride < w || (uint64_t)stride * h > uv ||
+	    uv + (uint64_t)stride * (h / 2) > size)
+		return -1;
+	if (rate < 64000 || rate > 20000000)
+		rate = 3000000;
+	if (!fps || fps > 60)
+		fps = 30;
+	if (idr || (*slot && ((*slot)->width != w || (*slot)->height != h))) {
+		vsp_enc_destroy(*slot);
+		*slot = NULL;
+	}
+	if (!*slot)
+		*slot = enc_open(w, h, rate, fps);
+	struct vsp_encoder *e = *slot;
+	if (!e)
+		return -1;
+	unsigned pitch = (w + 15) & ~15U, lines = (h + 15) & ~15U;
+	size_t plane = pitch * lines;
+	uint8_t *base = e->input.virt;
+	if (vsp_backend_dmabuf_sync(e->input.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
+		return -1;
+	memset(base, 16, plane);
+	memset(base + plane, 128, plane / 2);
+	for (unsigned i = 0; i < h; ++i)
+		memcpy(base + i * pitch, src + (size_t)i * stride, w);
+	for (unsigned i = 0; i < h / 2; ++i)
+		memcpy(base + plane + i * pitch, src + uv + (size_t)i * stride, w);
+	if (vsp_backend_dmabuf_sync(e->input.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE))
+		return -1;
+	uint64_t in[256] = { (uintptr_t)base, (uintptr_t)(base + plane), 0,
+			      e->input.iova, e->input.iova + plane };
+	unsigned params[] = { (uint64_t)e->count * 1000 / fps, 0, 0, w, h, 0, 0, rate, 2 };
+	memcpy(in + 0xc0, params, sizeof(params));
+	size_t used = 0;
+	for (int type = e->count ? -1 : 1; type >= -1; --type) {
+		uint64_t out[128] = {0};
+		int rc = type < 0 ? e->encode(e->handle, in, out) : e->header(e->handle, out, type);
+		if (rc || out[0] != (uintptr_t)e->stream.virt || out[64] < 5 ||
+		    out[64] > e->stream.size || out[64] > cap - used)
+			return -1;
+		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ))
+			return -1;
+		memcpy(dst + used, e->stream.virt, out[64]);
+		memcpy(dst + used, "\0\0\0\1", 4);
+		used += out[64];
+		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ))
+			return -1;
+	}
+	e->count++;
+	return (int)used;
+}

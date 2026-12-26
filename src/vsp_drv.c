@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <drm/drm_fourcc.h>
@@ -291,6 +292,7 @@ static void vsp_context_release_locked(struct vsp_context *ctx)
 {
 	if (!ctx || !ctx->in_use)
 		return;
+	vsp_enc_destroy(ctx->encoder);
 	if (ctx->hw) {
 		vsp_hw_destroy(ctx->hw);
 		ctx->hw = NULL;
@@ -335,6 +337,12 @@ static VAStatus vsp_QueryConfigProfiles(VADriverContextP ctx,
 	return VA_STATUS_SUCCESS;
 }
 
+static bool enc_available(VAProfile profile)
+{
+	return profile == VAProfileH264ConstrainedBaseline &&
+	       access("/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", R_OK) == 0;
+}
+
 static VAStatus vsp_QueryConfigEntrypoints(VADriverContextP ctx,
 					   VAProfile profile,
 					   VAEntrypoint *entrypoint_list,
@@ -356,6 +364,8 @@ static VAStatus vsp_QueryConfigEntrypoints(VADriverContextP ctx,
 
 	entrypoint_list[0] = VAEntrypointVLD;
 	*num_entrypoints = 1;
+	if (enc_available(profile))
+		entrypoint_list[(*num_entrypoints)++] = VAEntrypointEncSlice;
 	return VA_STATUS_SUCCESS;
 }
 
@@ -379,6 +389,23 @@ static VAStatus vsp_GetConfigAttributes(VADriverContextP ctx,
 	}
 	pthread_mutex_unlock(&drv->lock);
 
+	if (entrypoint == VAEntrypointEncSlice && enc_available(profile)) {
+		for (i = 0; i < num_attribs; ++i) {
+			unsigned v = VA_ATTRIB_NOT_SUPPORTED;
+			switch (attrib_list[i].type) {
+			case VAConfigAttribRTFormat: v = VA_RT_FORMAT_YUV420; break;
+			case VAConfigAttribRateControl: v = VA_RC_CBR; break;
+			case VAConfigAttribEncPackedHeaders: v = 0; break;
+			case VAConfigAttribEncMaxRefFrames: v = 1; break;
+			case VAConfigAttribEncMaxSlices: v = 1; break;
+			case VAConfigAttribMaxPictureWidth: v = 1280; break;
+			case VAConfigAttribMaxPictureHeight: v = 720; break;
+			default: break;
+			}
+			attrib_list[i].value = v;
+		}
+		return VA_STATUS_SUCCESS;
+	}
 	if (entrypoint != VAEntrypointVLD)
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
@@ -417,10 +444,13 @@ static VAStatus vsp_CreateConfig(VADriverContextP ctx,
 	if (!config_id || (num_attribs > 0 && !attrib_list))
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-	if (entrypoint != VAEntrypointVLD)
+	if (entrypoint != VAEntrypointVLD && !(entrypoint == VAEntrypointEncSlice && enc_available(profile)))
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
 	for (i = 0; i < num_attribs; i++) {
+		if (entrypoint == VAEntrypointEncSlice && attrib_list[i].type == VAConfigAttribRateControl &&
+		    attrib_list[i].value != VA_RC_CBR)
+			return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
 			if (!(attrib_list[i].value & VA_RT_FORMAT_YUV420))
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
@@ -514,10 +544,12 @@ static VAStatus vsp_QuerySurfaceAttributes(VADriverContextP ctx,
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
 	pthread_mutex_lock(&drv->lock);
-	if (!vsp_find_config(drv, config)) {
+	struct vsp_config *query_cfg = vsp_find_config(drv, config);
+	if (!query_cfg) {
 		pthread_mutex_unlock(&drv->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
 	}
+	bool enc = query_cfg->entrypoint == VAEntrypointEncSlice;
 	pthread_mutex_unlock(&drv->lock);
 
 	memset(attribs, 0, sizeof(attribs));
@@ -531,32 +563,32 @@ static VAStatus vsp_QuerySurfaceAttributes(VADriverContextP ctx,
 	attribs[count].type = VASurfaceAttribMinWidth;
 	attribs[count].flags = VA_SURFACE_ATTRIB_GETTABLE;
 	attribs[count].value.type = VAGenericValueTypeInteger;
-	attribs[count].value.value.i = VSP_MIN_WIDTH;
+	attribs[count].value.value.i = enc ? 160 : VSP_MIN_WIDTH;
 	count++;
 
 	attribs[count].type = VASurfaceAttribMaxWidth;
 	attribs[count].flags = VA_SURFACE_ATTRIB_GETTABLE;
 	attribs[count].value.type = VAGenericValueTypeInteger;
-	attribs[count].value.value.i = VSP_MAX_WIDTH;
+	attribs[count].value.value.i = enc ? 1280 : VSP_MAX_WIDTH;
 	count++;
 
 	attribs[count].type = VASurfaceAttribMinHeight;
 	attribs[count].flags = VA_SURFACE_ATTRIB_GETTABLE;
 	attribs[count].value.type = VAGenericValueTypeInteger;
-	attribs[count].value.value.i = VSP_MIN_HEIGHT;
+	attribs[count].value.value.i = enc ? 96 : VSP_MIN_HEIGHT;
 	count++;
 
 	attribs[count].type = VASurfaceAttribMaxHeight;
 	attribs[count].flags = VA_SURFACE_ATTRIB_GETTABLE;
 	attribs[count].value.type = VAGenericValueTypeInteger;
-	attribs[count].value.value.i = VSP_MAX_HEIGHT;
+	attribs[count].value.value.i = enc ? 720 : VSP_MAX_HEIGHT;
 	count++;
 
 	attribs[count].type = VASurfaceAttribMemoryType;
 	attribs[count].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
 	attribs[count].value.type = VAGenericValueTypeInteger;
 	attribs[count].value.value.i =
-		VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
+		VA_SURFACE_ATTRIB_MEM_TYPE_VA | (enc ? VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME : 0);
 	count++;
 
 	if (!attrib_list) {
@@ -589,6 +621,8 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 	size_t plane_bytes, alloc_size;
 	long page_sz;
 	unsigned int i, created = 0;
+	VASurfaceAttribExternalBuffers *external = NULL;
+	int mem_type = VA_SURFACE_ATTRIB_MEM_TYPE_VA;
 
 	if (!surfaces || num_surfaces == 0)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
@@ -608,16 +642,20 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 	for (i = 0; i < num_attribs; i++) {
 		if (!attrib_list)
 			return VA_STATUS_ERROR_INVALID_PARAMETER;
-		if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
+		if (attrib_list[i].type == VASurfaceAttribExternalBufferDescriptor) {
+			if (attrib_list[i].value.type != VAGenericValueTypePointer)
+				return VA_STATUS_ERROR_INVALID_PARAMETER;
+			external = attrib_list[i].value.value.p;
+		} else if (attrib_list[i].type == VASurfaceAttribPixelFormat) {
 			if (attrib_list[i].value.type != VAGenericValueTypeInteger)
 				return VA_STATUS_ERROR_INVALID_PARAMETER;
 			fourcc = (uint32_t)attrib_list[i].value.value.i;
 			if (fourcc != VA_FOURCC_NV12)
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
 		} else if (attrib_list[i].type == VASurfaceAttribMemoryType) {
-			int mem_type = attrib_list[i].value.value.i;
+			mem_type = attrib_list[i].value.value.i;
 			if (mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_VA &&
-			    mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+			    mem_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME)
 				return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
 		}
 	}
@@ -643,6 +681,28 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 	if (page_sz <= 0)
 		page_sz = 4096;
 	alloc_size = VSP_ALIGN(plane_bytes, (size_t)page_sz);
+	/* Chrome passes a single linear NV12 DMA-BUF, including row padding.
+	 * Only allow CPU staging for encoding. Never submit it as a decode target. */
+	if (mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) {
+		struct stat st;
+		if (!external || num_surfaces != 1 || !external->buffers ||
+		    external->num_buffers != 1 || external->num_planes != 2 ||
+		    external->pixel_format != VA_FOURCC_NV12 || external->offsets[0] ||
+		    external->pitches[0] != external->pitches[1] ||
+		    external->pitches[0] < width || external->pitches[0] > 8192 ||
+		    external->offsets[1] < height * external->pitches[0] ||
+		    external->buffers[0] > INT_MAX || fstat((int)external->buffers[0], &st) ||
+		    st.st_size <= 0 || st.st_size > 32 * 1024 * 1024 ||
+		    external->offsets[1] + (uint64_t)external->pitches[1] * ((height+1)/2) > (uint64_t)st.st_size)
+			return VA_STATUS_ERROR_INVALID_PARAMETER;
+		stride = external->pitches[0];
+		uv_offset = external->offsets[1];
+		alloc_size = st.st_size;
+		coded_w = stride;
+		coded_h = uv_offset / stride;
+	} else if (external) {
+		return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
+	}
 
 	pthread_mutex_lock(&drv->lock);
 
@@ -661,7 +721,12 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 		if (!surf)
 			goto err_rollback;
 
-		rc = vsp_backend_dmabuf_alloc(alloc_size, &dmabuf_fd, &is_uncached);
+		if (external) {
+			dmabuf_fd = fcntl((int)external->buffers[0], F_DUPFD_CLOEXEC, 0);
+			rc = dmabuf_fd < 0 ? -errno : 0;
+		} else {
+			rc = vsp_backend_dmabuf_alloc(alloc_size, &dmabuf_fd, &is_uncached);
+		}
 		if (rc < 0) {
 			vsp_log(drv, 1, "DMA-BUF alloc (%zu bytes) failed: %s",
 				alloc_size, strerror(-rc));
@@ -680,6 +745,7 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 		surf->uv_offset = uv_offset;
 		surf->rt_format = format;
 		surf->fourcc = fourcc;
+		surf->imported_fd = external != NULL;
 		surf->dmabuf_fd = dmabuf_fd;
 		surf->alloc_size = alloc_size;
 		surf->is_uncached = is_uncached;
@@ -900,6 +966,7 @@ static VAStatus vsp_CreateContext(VADriverContextP ctx,
 			vctx->in_use = true;
 			vctx->id = VSP_ID_CONTEXT_BASE + (VAContextID)i;
 			vctx->config_id = config_id;
+			vctx->encoding = cfg->entrypoint == VAEntrypointEncSlice;
 			vctx->profile = cfg->profile;
 			vctx->codec = cfg->codec;
 			vctx->picture_width = (uint32_t)picture_width;
@@ -949,7 +1016,7 @@ static VAStatus vsp_CreateBuffer(VADriverContextP ctx,
 	if (!buf_id || size == 0 || num_elements == 0)
 		return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-	/* Only the buffers a VLD decode actually consumes are accepted; letting
+	/* Only the buffers the supported codecs consume are accepted; letting
 	 * arbitrary types through would silently exhaust the fixed pool. */
 	switch (type) {
 	case VAPictureParameterBufferType:
@@ -957,6 +1024,11 @@ static VAStatus vsp_CreateBuffer(VADriverContextP ctx,
 	case VAProbabilityBufferType:
 	case VASliceParameterBufferType:
 	case VASliceDataBufferType:
+	case VAEncCodedBufferType:
+	case VAEncSequenceParameterBufferType:
+	case VAEncPictureParameterBufferType:
+	case VAEncSliceParameterBufferType:
+	case VAEncMiscParameterBufferType:
 	case VAImageBufferType:
 		break;
 	default:
@@ -1069,7 +1141,7 @@ static VAStatus vsp_MapBuffer(VADriverContextP ctx, VABufferID buf_id, void **pb
 	}
 
 	buf->mapped = true;
-	*pbuf = buf->data;
+	*pbuf = buf->type == VAEncCodedBufferType ? &buf->segment : buf->data;
 	pthread_mutex_unlock(&drv->lock);
 	return VA_STATUS_SUCCESS;
 }
@@ -1242,12 +1314,19 @@ static VAStatus vsp_BeginPicture(VADriverContextP ctx,
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	}
 
+	if (surf->imported_fd && !vctx->encoding) {
+		pthread_mutex_unlock(&drv->lock);
+		return VA_STATUS_ERROR_INVALID_SURFACE;
+	}
+
 	/* Synchronous decode: nothing can still be rendering here, but a client
 	 * that re-arms a surface without EndPicture must not inherit Rendering. */
 	if (surf->status == VASurfaceRendering)
 		surf->status = VASurfaceReady;
 
 	vsp_context_clear_picture_locked(vctx);
+	vctx->coded = VA_INVALID_ID;
+	vctx->idr = false;
 	vctx->in_picture = true;
 	vctx->current_target = render_target;
 	surf->status = VASurfaceRendering;
@@ -1280,6 +1359,25 @@ static VAStatus vsp_RenderPicture(VADriverContextP ctx,
 		if (!buf) {
 			pthread_mutex_unlock(&drv->lock);
 			return VA_STATUS_ERROR_INVALID_BUFFER;
+		}
+		if (vctx->encoding) {
+			if (buf->context_id != context || !buf->data) {
+				pthread_mutex_unlock(&drv->lock);
+				return VA_STATUS_ERROR_INVALID_BUFFER;
+			}
+			if (buf->type == VAEncPictureParameterBufferType &&
+			    buf->alloc_size >= sizeof(VAEncPictureParameterBufferH264)) {
+				VAEncPictureParameterBufferH264 *pic = buf->data;
+				vctx->coded = pic->coded_buf;
+				vctx->idr = pic->pic_fields.bits.idr_pic_flag;
+			} else if (buf->type == VAEncSequenceParameterBufferType &&
+				   buf->alloc_size >= sizeof(VAEncSequenceParameterBufferH264)) {
+				VAEncSequenceParameterBufferH264 *seq = buf->data;
+				vctx->bitrate = seq->bits_per_second;
+				if (seq->num_units_in_tick)
+					vctx->fps = seq->time_scale / seq->num_units_in_tick / 2;
+			}
+			continue;
 		}
 		switch (buf->type) {
 		case VAPictureParameterBufferType:
@@ -2167,7 +2265,31 @@ static VAStatus vsp_EndPicture(VADriverContextP ctx, VAContextID context)
 		return VA_STATUS_ERROR_INVALID_SURFACE;
 	}
 
-	switch (vctx->codec) {
+	if (vctx->encoding) {
+		struct vsp_buffer *out = vsp_find_buffer(drv, vctx->coded);
+		status = VA_STATUS_ERROR_INVALID_BUFFER;
+		if (out && out->type == VAEncCodedBufferType && out->context_id == context &&
+		    out->data && surf->fourcc == VA_FOURCC_NV12 &&
+		    VSP_ALIGN(surf->width, 16) == VSP_ALIGN(vctx->picture_width, 16) &&
+		    VSP_ALIGN(surf->height, 16) == VSP_ALIGN(vctx->picture_height, 16)) {
+			out->segment = (VACodedBufferSegment){0};
+			void *src = mmap(NULL, surf->alloc_size, PROT_READ, MAP_SHARED, surf->dmabuf_fd, 0);
+			status = VA_STATUS_ERROR_ENCODING_ERROR;
+			if (src != MAP_FAILED) {
+				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+				int n = vsp_enc_frame(&vctx->encoder, surf->width, surf->height,
+					src, surf->stride, surf->uv_offset, surf->alloc_size,
+					out->data, out->alloc_size, vctx->bitrate, vctx->fps, vctx->idr);
+				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+				munmap(src, surf->alloc_size);
+				if (n > 0) {
+					out->segment.buf = out->data;
+					out->segment.size = n;
+					status = VA_STATUS_SUCCESS;
+				}
+			}
+		}
+	} else switch (vctx->codec) {
 	case VSP_CODEC_H264:
 		status = vsp_decode_h264_locked(drv, vctx, surf);
 		break;

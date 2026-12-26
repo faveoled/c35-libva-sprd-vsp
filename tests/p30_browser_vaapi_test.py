@@ -440,28 +440,46 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
                 "awaitPromise": True, "returnByValue": True,
                 "expression": """(async codec => {
                     const cfg = {codec, width:640, height:360, framerate:30,
-                        bitrate:800000, hardwareAcceleration:'prefer-hardware'};
-                    let chunks=0, error='', enc;
+                        bitrate:800000, bitrateMode:'constant', hardwareAcceleration:'prefer-hardware'};
+                    let chunks=[], error='', enc, config, dec;
                     try {
                         if (!(await VideoEncoder.isConfigSupported(cfg)).supported)
                             return 'unsupported';
                         const canvas = new OffscreenCanvas(640,360);
                         const ctx = canvas.getContext('2d');
-                        enc = new VideoEncoder({output:()=>chunks++, error:e=>error=e.message});
+                        enc = new VideoEncoder({output:(chunk,meta)=>{chunks.push(chunk); if(meta.decoderConfig) config=meta.decoderConfig;}, error:e=>error=e.message});
                         enc.configure(cfg);
                         for (let i=0; i<12; i++) {
-                            ctx.fillRect(i*15,10,50,80);
+                            ctx.fillStyle = i % 2 ? '#fff' : '#000';
+                            ctx.fillRect(0,0,640,360);
                             const frame = new VideoFrame(canvas,{timestamp:i*33333});
                             try { enc.encode(frame); } finally { frame.close(); }
                         }
                         await enc.flush();
-                        return error || chunks;
+                        if (error || chunks.length !== 12 || !config)
+                            return error || 'incomplete output';
+                        let checked=0;
+                        dec=new VideoDecoder({output:f=>{
+                            try {
+                                ctx.drawImage(f,0,0);
+                                const v=ctx.getImageData(320,180,1,1).data[0];
+                                if (f.displayWidth===640 && f.displayHeight===360 &&
+                                    (checked%2 ? v>190 : v<65)) checked++;
+                            } finally { f.close(); }
+                        },error:e=>error=e.message});
+                        dec.configure({...config,hardwareAcceleration:'prefer-software'});
+                        for(const chunk of chunks) dec.decode(chunk);
+                        await dec.flush();
+                        return error || {chunks:chunks.length,checked};
                     } catch(e) {return error || e.message;}
-                    finally {if (enc && enc.state !== 'closed') enc.close();}
+                    finally {
+                        if (enc && enc.state !== 'closed') enc.close();
+                        if (dec && dec.state !== 'closed') dec.close();
+                    }
                 })(""" + json.dumps(codec) + ")"
             })
             result = probe.get("result", {}).get("result", {}).get("value")
-            print(f"  WebCodecs {codec} prefer-hardware: {result}, vsp_irq=+{read_vsp_irqs()-irq0}")
+            print(f"  WebCodecs {codec} CBR prefer-hardware: {result}, vsp_irq=+{read_vsp_irqs()-irq0}")
         cdp.close()
     finally:
         proc.terminate()
@@ -588,7 +606,7 @@ def main():
                 "vaapi_flags_sandbox_on",
                 args.chrome,
                 [
-                    "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks",
+                    "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks",
                     "--ignore-gpu-blocklist",
                 ],
                 clips, port, work, 9338,

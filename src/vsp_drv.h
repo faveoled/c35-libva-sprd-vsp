@@ -135,6 +135,7 @@ struct vsp_buffer {
 
 	/* True when data was allocated here and must be freed on release. */
 	bool owns_data;
+	VACodedBufferSegment segment;
 
 	/* Optional backing for vaDeriveImage / vaCreateImage */
 	VASurfaceID derived_surface;
@@ -178,6 +179,10 @@ struct vsp_context {
 
 	/* Hardware decode session (NULL until initialized on first decode) */
 	struct vsp_hw_session *hw;
+	bool encoding, idr;
+	unsigned bitrate, fps;
+	VABufferID coded;
+	struct vsp_encoder *encoder;
 	struct h264_annexb_buf annexb_buf;
 	uint64_t decoded_frames;
 };

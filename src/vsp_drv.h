@@ -181,7 +181,7 @@ struct vsp_context {
 	/* Hardware decode session (NULL until initialized on first decode) */
 	struct vsp_hw_session *hw;
 	bool encoding, idr;
-	unsigned bitrate, fps, peak, target;
+	unsigned bitrate, fps, peak, target, visible_w, visible_h;
 	bool vbr;
 	VABufferID coded;
 	struct vsp_encoder *encoder;

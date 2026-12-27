@@ -1417,6 +1417,9 @@ struct vsp_encoder {
 	int (*encode)(void *, void *, void *);
 	unsigned count, width, height;
 	int64_t credit;
+	unsigned last_rate;
+	uint8_t headers[1024];
+	size_t headers_size;
 	bool ready;
 };
 
@@ -1555,9 +1558,13 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 	memcpy(in + 0xc0, params, sizeof(params));
 	/* P5Y6 H264EncStrmEncode checks the change flag at byte 1648
 	 * before consuming params[7]. Each update resets the rate model. */
-	if (vbr && e->count && !(e->count % 15))
+	if (!e->count)
+		e->last_rate = rate;
+	if (e->count && ((vbr && !(e->count % 15)) || (!vbr && e->last_rate != rate))) {
 		((uint8_t *)in)[1648] = 1;
-	size_t used = 0;
+		e->last_rate = rate;
+	}
+	size_t used = 0, headers = 0;
 	for (int type = e->count ? -1 : 1; type >= -1; --type) {
 		uint64_t out[128] = {0};
 		int rc = type < 0 ? e->encode(e->handle, in, out) : e->header(e->handle, out, type);
@@ -1569,6 +1576,8 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		memcpy(dst + used, e->stream.virt, out[64]);
 		memcpy(dst + used, "\0\0\0\1", 4);
 		used += out[64];
+		if (type == 0)
+			headers = used;
 		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ))
 			return -1;
 	}
@@ -1589,6 +1598,18 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		unsigned level = mbs * fps > 108000 || (vbr ? peak : target) > 14000000 ? 32 : 31;
 		if (dst[7] < level)
 			dst[7] = level;
+		if (headers < 8 || headers > sizeof(e->headers))
+			return -1;
+		memcpy(e->headers, dst, headers);
+		e->headers_size = headers;
+	} else if ((dst[4] & 31) == 5) {
+		/* Vendor periodic IDRs can arrive without a VA keyframe request.
+		 * WebRTC needs a self-contained access unit for resolution parsing. */
+		if (e->headers_size > cap - used)
+			return -1;
+		memmove(dst + e->headers_size, dst, used);
+		memcpy(dst, e->headers, e->headers_size);
+		used += e->headers_size;
 	}
 	if (vbr) {
 		int64_t limit = target / 2;

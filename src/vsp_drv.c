@@ -1384,6 +1384,16 @@ static VAStatus vsp_RenderPicture(VADriverContextP ctx,
 				   buf->alloc_size >= sizeof(VAEncSequenceParameterBufferH264)) {
 				VAEncSequenceParameterBufferH264 *seq = buf->data;
 				vctx->bitrate = seq->bits_per_second;
+				/* WebRTC submits macroblock-aligned NV12 surfaces. Only trim
+				 * trailing padding on progressive 4:2:0 pictures. */
+				vctx->visible_w = vctx->visible_h = 0;
+				if (seq->frame_cropping_flag && !seq->frame_crop_top_offset &&
+				    !seq->frame_crop_left_offset && seq->frame_crop_right_offset < 8 &&
+				    seq->frame_crop_bottom_offset < 8 && seq->picture_width_in_mbs &&
+				    seq->picture_height_in_mbs) {
+					vctx->visible_w = 16u * seq->picture_width_in_mbs - 2u * seq->frame_crop_right_offset;
+					vctx->visible_h = 16u * seq->picture_height_in_mbs - 2u * seq->frame_crop_bottom_offset;
+				}
 				if (seq->num_units_in_tick)
 					vctx->fps = seq->time_scale / seq->num_units_in_tick / 2;
 			} else if (buf->type == VAEncMiscParameterBufferType &&
@@ -2298,7 +2308,12 @@ static VAStatus vsp_EndPicture(VADriverContextP ctx, VAContextID context)
 			status = VA_STATUS_ERROR_ENCODING_ERROR;
 			if (src != MAP_FAILED) {
 				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-				int n = vsp_enc_frame(&vctx->encoder, surf->width, surf->height,
+				unsigned w = surf->width, h = surf->height;
+				if (vctx->visible_w && vctx->visible_w <= w && w - vctx->visible_w < 16)
+					w = vctx->visible_w;
+				if (vctx->visible_h && vctx->visible_h <= h && h - vctx->visible_h < 16)
+					h = vctx->visible_h;
+				int n = vsp_enc_frame(&vctx->encoder, w, h,
 					src, surf->stride, surf->uv_offset, surf->alloc_size,
 					out->data, out->alloc_size, vctx->target ? vctx->target : vctx->bitrate,
 					vctx->fps, vctx->idr, vctx->vbr, vctx->peak,

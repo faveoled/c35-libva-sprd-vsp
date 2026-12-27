@@ -234,7 +234,23 @@ test checks 12 decoded black/white frames and counts VSP interrupts.
 All four H.264 cases passed on Chrome 159. VP8 and VP9 remain decode-only.
 Arch Linux ARM Chromium 159.0.8154.112 returned unsupported for the same
 CBR test with zero VSP interrupts. The working result applies to Google Chrome
-159.0.8154.112. WebRTC negotiation and individual sites remain untested.
+159.0.8154.112. Driver 0.1.0-4 handles trailing macroblock padding, repeats SPS/PPS
+on vendor-generated IDRs and forwards updated CBR targets. Individual sites
+and real network congestion remain untested.
+
+Run `python tests/p30_webrtc_test.py` in the P30 Wayland session with
+Chrome 159 and the P30 GBM backend installed. Close other VSP workloads.
+The test uses a synthetic canvas and two local peers with no STUN server.
+It requests H.264 at 360p, 540p and 720p, then changes the sender limit
+from 1.6 Mbit/s to 550 kbit/s. It checks visible resolution, advancing
+frame counts and aggregate VSP interrupts. IRQ counts are indirect evidence.
+For diagnosis also inspect Chrome's VA-API logs for decoder fallback.
+
+P5Y6 vendor_a contains libomx_vpxenc_hw_sprd.so in lib and lib64. The
+64-bit library exports VP8EncInit, VP8EncStrmEncode and VP8EncRelease.
+No VP9 encoder exports were found. The stock Codec2 XML lists only
+decoders for both codecs. VP8 encoding needs separate integration and
+bitstream verification. Do not distribute the vendor library here.
 
 On existing P30 installations with /usr/lib/dri aliases pointing into
 /usr/lib/aarch64-linux-gnu/dri, build the driver package from packaging/arch

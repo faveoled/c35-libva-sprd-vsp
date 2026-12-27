@@ -1454,7 +1454,7 @@ void vsp_enc_destroy(struct vsp_encoder *e)
 	free(e);
 }
 
-static struct vsp_encoder *enc_open(unsigned w, unsigned h, unsigned rate, unsigned fps)
+static struct vsp_encoder *enc_open(unsigned w, unsigned h, unsigned rate, unsigned fps, bool hevc)
 {
 	struct vsp_encoder *e = calloc(1, sizeof(*e));
 	if (!e)
@@ -1462,15 +1462,16 @@ static struct vsp_encoder *enc_open(unsigned w, unsigned h, unsigned rate, unsig
 	e->input.fd = e->stream.fd = e->workspace.fd = e->dma.vsp_fd = -1;
 	e->mem = calloc(1, 2 << 20);
 	e->compat = dlopen("/usr/lib/p30/vsp/libp30.so", RTLD_NOW | RTLD_GLOBAL);
-	e->lib = dlopen("/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", RTLD_NOW | RTLD_LOCAL);
+	e->lib = dlopen(hevc ? "/usr/lib/p30/vsp/libomx_hevcenc_hw_sprd.so" :
+			"/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", RTLD_NOW | RTLD_LOCAL);
 	if (!e->compat || !e->lib || !e->mem)
 		goto fail;
-	int (*pre)(void *, void *) = dlsym(e->lib, "H264EncPreInit");
-	int (*init)(void *, void *, void *, void *) = dlsym(e->lib, "H264EncInit");
-	int (*set)(void *, void *) = dlsym(e->lib, "H264EncSetConf");
-	e->release = dlsym(e->lib, "H264EncRelease");
-	e->header = dlsym(e->lib, "H264EncGenHeader");
-	e->encode = dlsym(e->lib, "H264EncStrmEncode");
+	int (*pre)(void *, void *) = dlsym(e->lib, hevc ? "H265EncPreInit" : "H264EncPreInit");
+	int (*init)(void *, void *, void *, void *) = dlsym(e->lib, hevc ? "H265EncInit" : "H264EncInit");
+	int (*set)(void *, void *) = dlsym(e->lib, hevc ? "H265EncSetConf" : "H264EncSetConf");
+	e->release = dlsym(e->lib, hevc ? "H265EncRelease" : "H264EncRelease");
+	e->header = dlsym(e->lib, hevc ? "H265EncGenHeader" : "H264EncGenHeader");
+	e->encode = dlsym(e->lib, hevc ? "H265EncStrmEncode" : "H264EncStrmEncode");
 	e->desc[0] = (uintptr_t)e->mem;
 	e->desc[2] = 2 << 20;
 	if (!pre || !init || !set || !e->release || !e->header || !e->encode ||
@@ -1505,7 +1506,7 @@ fail:
 int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		  const uint8_t *src, unsigned stride, unsigned uv, size_t size,
 		  uint8_t *dst, size_t cap, unsigned rate, unsigned fps, bool idr,
-		  bool vbr, unsigned peak, bool main_profile)
+		  bool vbr, unsigned peak, bool main_profile, bool hevc)
 {
 	if (!src || !dst || w < 160 || h < 96 || w > 1280 || h > 720 ||
 	    (w & 1) || (h & 1) || stride < w || (uint64_t)stride * h > uv ||
@@ -1520,7 +1521,7 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		*slot = NULL;
 	}
 	if (!*slot)
-		*slot = enc_open(w, h, rate, fps);
+		*slot = enc_open(w, h, rate, fps, hevc);
 	struct vsp_encoder *e = *slot;
 	if (!e)
 		return -1;
@@ -1560,15 +1561,17 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 	 * before consuming params[7]. Each update resets the rate model. */
 	if (!e->count)
 		e->last_rate = rate;
-	if (e->count && ((vbr && !(e->count % 15)) || (!vbr && e->last_rate != rate))) {
+	if (!hevc && e->count && ((vbr && !(e->count % 15)) || (!vbr && e->last_rate != rate))) {
 		((uint8_t *)in)[1648] = 1;
 		e->last_rate = rate;
 	}
 	size_t used = 0, headers = 0;
-	for (int type = e->count ? -1 : 1; type >= -1; --type) {
+	/* AVC requests SPS/PPS as 1,0. HEVC uses VPS/SPS/PPS as 0,1,2. */
+	for (int i = e->count ? -1 : (hevc ? 2 : 1); i >= -1; --i) {
+		int type = hevc && i >= 0 ? 2 - i : i;
 		uint64_t out[128] = {0};
 		int rc = type < 0 ? e->encode(e->handle, in, out) : e->header(e->handle, out, type);
-		if (rc || out[0] != (uintptr_t)e->stream.virt || out[64] < 5 ||
+		if (rc || out[0] != (uintptr_t)e->stream.virt || out[64] < (hevc ? 6u : 5u) ||
 		    out[64] > e->stream.size || out[64] > cap - used)
 			return -1;
 		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ))
@@ -1576,15 +1579,25 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		memcpy(dst + used, e->stream.virt, out[64]);
 		memcpy(dst + used, "\0\0\0\1", 4);
 		used += out[64];
-		if (type == 0)
+		if (i == 0)
 			headers = used;
 		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ))
 			return -1;
+		if (hevc && type >= 0 && ((dst[used - out[64] + 4] >> 1) & 63) != 32 + type)
+			return -1;
+	}
+	unsigned nal = hevc ? (dst[headers + 4] >> 1) & 63 : dst[headers + 4] & 31;
+	bool keyframe = hevc ? (nal == 19 || nal == 20) : nal == 5;
+	if (hevc && !e->count) {
+		if (headers > sizeof(e->headers) || !keyframe)
+			return -1;
+		memcpy(e->headers, dst, headers);
+		e->headers_size = headers;
 	}
 	/* P5Y6 emits progressive I/P CAVLC with one slice group and no
 	 * redundant pictures. This subset has identical Main slice syntax.
 	 * Only adapt the known AVC SPS, never change an unknown profile. */
-	if (!e->count) {
+	if (!hevc && !e->count) {
 		if (used < 8 || (dst[4] & 31) != 7 || dst[5] != 66)
 			return -1;
 		if (main_profile) {
@@ -1602,7 +1615,7 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 			return -1;
 		memcpy(e->headers, dst, headers);
 		e->headers_size = headers;
-	} else if ((dst[4] & 31) == 5) {
+	} else if (e->count && keyframe) {
 		/* Vendor periodic IDRs can arrive without a VA keyframe request.
 		 * WebRTC needs a self-contained access unit for resolution parsing. */
 		if (e->headers_size > cap - used)

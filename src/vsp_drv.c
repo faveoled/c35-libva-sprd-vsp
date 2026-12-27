@@ -339,6 +339,8 @@ static VAStatus vsp_QueryConfigProfiles(VADriverContextP ctx,
 
 static bool enc_available(VAProfile profile)
 {
+	if (profile == VAProfileHEVCMain)
+		return access("/usr/lib/p30/vsp/libomx_hevcenc_hw_sprd.so", R_OK) == 0;
 	return (profile == VAProfileH264ConstrainedBaseline || profile == VAProfileH264Main) &&
 	       access("/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", R_OK) == 0;
 }
@@ -394,7 +396,7 @@ static VAStatus vsp_GetConfigAttributes(VADriverContextP ctx,
 			unsigned v = VA_ATTRIB_NOT_SUPPORTED;
 			switch (attrib_list[i].type) {
 			case VAConfigAttribRTFormat: v = VA_RT_FORMAT_YUV420; break;
-			case VAConfigAttribRateControl: v = VA_RC_CBR | VA_RC_VBR; break;
+			case VAConfigAttribRateControl: v = profile == VAProfileHEVCMain ? VA_RC_CBR : VA_RC_CBR | VA_RC_VBR; break;
 			case VAConfigAttribEncPackedHeaders: v = 0; break;
 			case VAConfigAttribEncMaxRefFrames: v = 1; break;
 			case VAConfigAttribEncMaxSlices: v = 1; break;
@@ -451,6 +453,8 @@ static VAStatus vsp_CreateConfig(VADriverContextP ctx,
 	for (i = 0; i < num_attribs; i++) {
 		if (entrypoint == VAEntrypointEncSlice && attrib_list[i].type == VAConfigAttribRateControl) {
 			if (attrib_list[i].value != VA_RC_CBR && attrib_list[i].value != VA_RC_VBR)
+				return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+			if (profile == VAProfileHEVCMain && attrib_list[i].value != VA_RC_CBR)
 				return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
 			vbr = attrib_list[i].value == VA_RC_VBR;
 		}
@@ -1375,7 +1379,27 @@ static VAStatus vsp_RenderPicture(VADriverContextP ctx,
 				pthread_mutex_unlock(&drv->lock);
 				return VA_STATUS_ERROR_INVALID_BUFFER;
 			}
-			if (buf->type == VAEncPictureParameterBufferType &&
+			if (vctx->profile == VAProfileHEVCMain &&
+			    (buf->type == VAEncPictureParameterBufferType ||
+			     buf->type == VAEncSequenceParameterBufferType)) {
+				if (buf->type == VAEncPictureParameterBufferType &&
+				    buf->alloc_size >= sizeof(VAEncPictureParameterBufferHEVC)) {
+					VAEncPictureParameterBufferHEVC *pic = buf->data;
+					vctx->coded = pic->coded_buf;
+					vctx->idr = pic->pic_fields.bits.idr_pic_flag;
+				} else if (buf->type == VAEncSequenceParameterBufferType &&
+					   buf->alloc_size >= sizeof(VAEncSequenceParameterBufferHEVC)) {
+					VAEncSequenceParameterBufferHEVC *seq = buf->data;
+					vctx->bitrate = seq->bits_per_second;
+					vctx->visible_w = seq->pic_width_in_luma_samples;
+					vctx->visible_h = seq->pic_height_in_luma_samples;
+					if (seq->vui_num_units_in_tick)
+						vctx->fps = seq->vui_time_scale / seq->vui_num_units_in_tick;
+				} else {
+					pthread_mutex_unlock(&drv->lock);
+					return VA_STATUS_ERROR_INVALID_BUFFER;
+				}
+			} else if (buf->type == VAEncPictureParameterBufferType &&
 			    buf->alloc_size >= sizeof(VAEncPictureParameterBufferH264)) {
 				VAEncPictureParameterBufferH264 *pic = buf->data;
 				vctx->coded = pic->coded_buf;
@@ -2317,7 +2341,7 @@ static VAStatus vsp_EndPicture(VADriverContextP ctx, VAContextID context)
 					src, surf->stride, surf->uv_offset, surf->alloc_size,
 					out->data, out->alloc_size, vctx->target ? vctx->target : vctx->bitrate,
 					vctx->fps, vctx->idr, vctx->vbr, vctx->peak,
-					vctx->profile == VAProfileH264Main);
+					vctx->profile == VAProfileH264Main, vctx->profile == VAProfileHEVCMain);
 				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 				munmap(src, surf->alloc_size);
 				if (n > 0) {

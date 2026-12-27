@@ -196,6 +196,24 @@ p30-libva-sprd-vsp/
 The driver, tests and AV1 experiment sources are released under the MIT
 License; see `LICENSE` and the SPDX headers in each source file.
 
+## P30 HEVC Main hardware encoding
+
+Driver 0.1.0-5 supports linear NV12, CBR and I/P pictures up to 1280×720.
+Prepare your own P5Y6 lib64/libomx_hevcenc_hw_sprd.so with
+p30-mainline/vsp/prepare_decoder.py and install the converted library beside
+libp30.so in /usr/lib/p30/vsp. Restart clients to refresh VA profiles.
+The vendor encoder generates VPS/SPS/PPS. Packed headers are unsupported.
+
+```sh
+LIBVA_DRIVER_NAME=sprd_vsp ffmpeg -vaapi_device /dev/dri/renderD128 \
+  -f lavfi -i testsrc2=s=1280x720:r=30 -frames:v 90 -vf format=nv12,hwupload \
+  -c:v hevc_vaapi -bf 0 -g 45 -b:v 2M test.hevc
+ffmpeg -xerror -i test.hevc -f null -
+```
+
+On P5Y6, 640×360 and 1280×720 each produced 90 decodable frames and
+90 VSP interrupts. Browser HEVC encoding has not been tested.
+
 ## P30 H.264 hardware encoding
 
 Use your own P5Y6 vendor encoder. Prepare it with the updated
@@ -249,8 +267,8 @@ For diagnosis also inspect Chrome's VA-API logs for decoder fallback.
 P5Y6 vendor_a contains libomx_vpxenc_hw_sprd.so in lib and lib64. The
 64-bit library exports VP8EncInit, VP8EncStrmEncode and VP8EncRelease.
 No VP9 encoder exports were found. The stock Codec2 XML lists only
-decoders for both codecs. VP8 encoding needs separate integration and
-bitstream verification. Do not distribute the vendor library here.
+decoders for both codecs. VP8 produced a 32-byte IVF header but timed out
+on the first frame (VSP_INT_RAW 0xc, zero output bytes). Keep VP8 encode disabled. Do not distribute the vendor library here.
 
 On existing P30 installations with /usr/lib/dri aliases pointing into
 /usr/lib/aarch64-linux-gnu/dri, build the driver package from packaging/arch

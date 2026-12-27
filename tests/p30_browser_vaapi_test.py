@@ -434,7 +434,8 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
         cdp.call("Runtime.evaluate", {"expression":
             "document.querySelectorAll('video').forEach(v => {v.pause(); v.removeAttribute('src'); v.load()})"})
         cdp.pump(0.6)
-        modes = [(codec, mode) for codec in ("avc1.42001f", "avc1.4d001f")
+        modes = [(codec, mode) for codec in ("avc1.42001f", "avc1.4d001f",
+                                             "hvc1.1.6.L93.B0", "hev1.1.6.L93.B0")
                  for mode in ("constant", "variable")]
         for codec, mode in modes + [("vp8", "constant"), ("vp09.00.10.08", "constant")]:
             irq0 = read_vsp_irqs()

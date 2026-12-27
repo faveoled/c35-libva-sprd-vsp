@@ -212,7 +212,10 @@ ffmpeg -xerror -i test.hevc -f null -
 ```
 
 On P5Y6, 640×360 and 1280×720 each produced 90 decodable frames and
-90 VSP interrupts. Browser HEVC encoding has not been tested.
+90 VSP interrupts. Chrome 159 on this P30 returned unsupported from WebCodecs
+VideoEncoder.isConfigSupported for both hvc1.1.6.L93.B0 and hev1.1.6.L93.B0
+at 640×360 with constant and variable bitrate. The H.264 control encoded
+and verified 12/12 frames per mode. Use FFmpeg hevc_vaapi for HEVC.
 
 ## P30 H.264 hardware encoding
 
@@ -268,7 +271,10 @@ P5Y6 vendor_a contains libomx_vpxenc_hw_sprd.so in lib and lib64. The
 64-bit library exports VP8EncInit, VP8EncStrmEncode and VP8EncRelease.
 No VP9 encoder exports were found. The stock Codec2 XML lists only
 decoders for both codecs. VP8 produced a 32-byte IVF header but timed out
-on the first frame (VSP_INT_RAW 0xc, zero output bytes). Keep VP8 encode disabled. Do not distribute the vendor library here.
+on the first frame (VSP_INT_RAW 0xc, zero output bytes). The 32-bit and 64-bit
+P5Y6 libraries share the same 4576-byte VP8 command table. The 64-bit
+probe wrote a partial header but no second partition. Keeping the VSP
+runtime active did not resolve the timeout. Keep VP8 encode disabled. Do not distribute the vendor library here.
 
 On existing P30 installations with /usr/lib/dri aliases pointing into
 /usr/lib/aarch64-linux-gnu/dri, build the driver package from packaging/arch

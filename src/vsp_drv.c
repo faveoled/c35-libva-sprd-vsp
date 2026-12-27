@@ -1927,6 +1927,20 @@ static VAStatus vsp_decode_hevc_locked(struct vsp_driver_data *drv,
 		return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
 	}
 
+	/* On P5Y6, reusing the HEVC DPB across a seek to IDR can fault
+	 * inside H265DecDecode_NALU. Only IDR discards all references;
+	 * keep the session for CRA pictures with leading frames. */
+	if (vctx->hw && vctx->decoded_frames) {
+		size_t off = slices[0].param ? slices[0].param->slice_data_offset : 0;
+		unsigned type = 0;
+		if (slices[0].data && off < slices[0].data_len && slices[0].data_len - off >= 2)
+			type = (slices[0].data[off] >> 1) & 63;
+		if (type == 19 || type == 20 || pic->slice_parsing_fields.bits.IdrPicFlag) {
+			vsp_hw_destroy(vctx->hw);
+			vctx->hw = NULL;
+		}
+	}
+
 	if (!vctx->hw) {
 		struct vsp_hw_config hw_cfg;
 
@@ -2086,6 +2100,7 @@ static VAStatus vsp_decode_vpx_locked(struct vsp_driver_data *drv,
 				      struct vsp_surface *surf)
 {
 	bool is_vp9 = (vctx->codec == VSP_CODEC_VP9);
+	bool whole_vp8 = false;
 	const char *cname = is_vp9 ? "VP9" : "VP8";
 	struct vsp_hw_surface_desc target_desc;
 	const uint8_t *payload = NULL;
@@ -2156,6 +2171,24 @@ static VAStatus vsp_decode_vpx_locked(struct vsp_driver_data *drv,
 					off = sp->slice_data_offset;
 					if (sp->slice_data_size > 0)
 						len = sp->slice_data_size;
+				}
+			}
+			/* Chromium includes the uncompressed header in both the data
+			 * buffer and the size. Its offset points past that header.
+			 * Preserve the original tag, including show_frame, verbatim. */
+			if (pic && sp0 && vctx->num_slice_data_bufs == 1 &&
+			    vctx->num_slice_param_bufs == 1 &&
+			    sp0->slice_data_size == dbuf->alloc_size &&
+			    sp0->slice_data_flag == VA_SLICE_DATA_FLAG_ALL &&
+			    off == (pic->pic_fields.bits.key_frame ? 3u : 10u) && len > off) {
+				const uint8_t *p = dbuf->data;
+				unsigned tag = p[0] | (p[1] << 8) | (p[2] << 16);
+				if ((tag & 1) == pic->pic_fields.bits.key_frame &&
+				    (tag >> 5) <= len - off &&
+				    (off == 3 || (p[3] == 0x9d && p[4] == 1 && p[5] == 0x2a))) {
+					whole_vp8 = true;
+					already_has_hdr = true;
+					off = 0;
 				}
 			}
 			if (off > dbuf->alloc_size || len == 0 || len > dbuf->alloc_size - off) {
@@ -2235,7 +2268,7 @@ static VAStatus vsp_decode_vpx_locked(struct vsp_driver_data *drv,
 					off = sp->slice_data_offset;
 					if (sp->slice_data_size > 0)
 						len = sp->slice_data_size;
-				} else if (!is_vp9 && pbuf->alloc_size >= sizeof(VASliceParameterBufferVP8)) {
+				} else if (!is_vp9 && !whole_vp8 && pbuf->alloc_size >= sizeof(VASliceParameterBufferVP8)) {
 					const VASliceParameterBufferVP8 *sp = pbuf->data;
 					off = sp->slice_data_offset;
 					if (sp->slice_data_size > 0)

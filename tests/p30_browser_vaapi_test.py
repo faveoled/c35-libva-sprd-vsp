@@ -409,7 +409,10 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
             irq0 = read_vsp_irqs()
             url = f"http://127.0.0.1:{http_port}/player.html?src=/{fname}&tag={name}"
             cdp.call("Page.navigate", {"url": url})
-            cdp.pump(3.6)
+            # Four-second, 30 fps clips. Cross the first loop boundary:
+            # the P5Y6 HEVC decoder previously crashed on the next IDR.
+            loop_test = name in ("hevc_720", "vp8_720")
+            cdp.pump(10.0 if loop_test else 3.6)
             st = cdp.call("Runtime.evaluate", {
                 "expression": "window.__collectStats ? window.__collectStats() : null",
                 "returnByValue": True,
@@ -421,7 +424,9 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
             is_plat = props.get("kIsPlatformVideoDecoder", "<none>")
             irq_delta = irq1 - irq0
             px = val.get("px") or {}
-            hw_ok = (str(is_plat).lower() == "true" and irq_delta > 0 and val.get("total", 0) > 0 and px.get("ok"))
+            hw_ok = (str(is_plat).lower() == "true" and irq_delta > 0
+                     and val.get("total", 0) > (120 if loop_test else 0)
+                     and px.get("ok") and not val.get("err"))
             tag = "HW_PASS" if hw_ok else "SW_OR_FAIL"
             print(
                 f"  [{tag:10s}] {name:9s}: decoder={dec_name:18s} plat={str(is_plat):5s} "

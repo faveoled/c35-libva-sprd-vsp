@@ -1416,6 +1416,7 @@ struct vsp_encoder {
 	int (*header)(void *, void *, int);
 	int (*encode)(void *, void *, void *);
 	unsigned count, width, height;
+	int64_t credit;
 	bool ready;
 };
 
@@ -1500,7 +1501,8 @@ fail:
 
 int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		  const uint8_t *src, unsigned stride, unsigned uv, size_t size,
-		  uint8_t *dst, size_t cap, unsigned rate, unsigned fps, bool idr)
+		  uint8_t *dst, size_t cap, unsigned rate, unsigned fps, bool idr,
+		  bool vbr, unsigned peak, bool main_profile)
 {
 	if (!src || !dst || w < 160 || h < 96 || w > 1280 || h > 720 ||
 	    (w & 1) || (h & 1) || stride < w || (uint64_t)stride * h > uv ||
@@ -1534,8 +1536,27 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		return -1;
 	uint64_t in[256] = { (uintptr_t)base, (uintptr_t)(base + plane), 0,
 			      e->input.iova, e->input.iova + plane };
+	/* Spend up to half a second of unused bits on more complex frames.
+	 * The VSP accepts a new target in bits/s with each input buffer. */
+	unsigned target = rate;
+	if (vbr) {
+		if (!peak)
+			peak = rate + rate / 2;
+		if (peak < target)
+			peak = target;
+		if (peak > 20000000)
+			peak = 20000000;
+		int64_t adjusted = rate + e->credit * 2;
+		if (adjusted < 64000)
+			adjusted = 64000;
+		rate = adjusted > peak ? peak : (unsigned)adjusted;
+	}
 	unsigned params[] = { (uint64_t)e->count * 1000 / fps, 0, 0, w, h, 0, 0, rate, 2 };
 	memcpy(in + 0xc0, params, sizeof(params));
+	/* P5Y6 H264EncStrmEncode checks the change flag at byte 1648
+	 * before consuming params[7]. Each update resets the rate model. */
+	if (vbr && e->count && !(e->count % 15))
+		((uint8_t *)in)[1648] = 1;
 	size_t used = 0;
 	for (int type = e->count ? -1 : 1; type >= -1; --type) {
 		uint64_t out[128] = {0};
@@ -1550,6 +1571,30 @@ int vsp_enc_frame(struct vsp_encoder **slot, unsigned w, unsigned h,
 		used += out[64];
 		if (vsp_backend_dmabuf_sync(e->stream.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ))
 			return -1;
+	}
+	/* P5Y6 emits progressive I/P CAVLC with one slice group and no
+	 * redundant pictures. This subset has identical Main slice syntax.
+	 * Only adapt the known AVC SPS, never change an unknown profile. */
+	if (!e->count) {
+		if (used < 8 || (dst[4] & 31) != 7 || dst[5] != 66)
+			return -1;
+		if (main_profile) {
+			dst[5] = 77;
+			dst[6] = 0;
+		} else {
+			dst[6] |= 0x40;
+		}
+		/* The vendor SPS can report level 2.0 even at 640x360p30. */
+		unsigned mbs = (pitch / 16) * (lines / 16);
+		unsigned level = mbs * fps > 108000 || (vbr ? peak : target) > 14000000 ? 32 : 31;
+		if (dst[7] < level)
+			dst[7] = level;
+	}
+	if (vbr) {
+		int64_t limit = target / 2;
+		e->credit += (int64_t)target / fps - (int64_t)used * 8;
+		if (e->credit > limit) e->credit = limit;
+		if (e->credit < -limit) e->credit = -limit;
 	}
 	e->count++;
 	return (int)used;

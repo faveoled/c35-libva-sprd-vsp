@@ -434,13 +434,15 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
         cdp.call("Runtime.evaluate", {"expression":
             "document.querySelectorAll('video').forEach(v => {v.pause(); v.removeAttribute('src'); v.load()})"})
         cdp.pump(0.6)
-        for codec in ("avc1.42001f", "vp8", "vp09.00.10.08"):
+        modes = [(codec, mode) for codec in ("avc1.42001f", "avc1.4d001f")
+                 for mode in ("constant", "variable")]
+        for codec, mode in modes + [("vp8", "constant"), ("vp09.00.10.08", "constant")]:
             irq0 = read_vsp_irqs()
             probe = cdp.call("Runtime.evaluate", {
                 "awaitPromise": True, "returnByValue": True,
-                "expression": """(async codec => {
+                "expression": """(async ([codec, bitrateMode]) => {
                     const cfg = {codec, width:640, height:360, framerate:30,
-                        bitrate:800000, bitrateMode:'constant', hardwareAcceleration:'prefer-hardware'};
+                        bitrate:800000, bitrateMode, hardwareAcceleration:'prefer-hardware'};
                     let chunks=[], error='', enc, config, dec;
                     try {
                         if (!(await VideoEncoder.isConfigSupported(cfg)).supported)
@@ -476,10 +478,10 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
                         if (enc && enc.state !== 'closed') enc.close();
                         if (dec && dec.state !== 'closed') dec.close();
                     }
-                })(""" + json.dumps(codec) + ")"
+                })(""" + json.dumps([codec, mode]) + ")"
             })
             result = probe.get("result", {}).get("result", {}).get("value")
-            print(f"  WebCodecs {codec} CBR prefer-hardware: {result}, vsp_irq=+{read_vsp_irqs()-irq0}")
+            print(f"  WebCodecs {codec} {mode} prefer-hardware: {result}, vsp_irq=+{read_vsp_irqs()-irq0}")
         cdp.close()
     finally:
         proc.terminate()
@@ -606,7 +608,7 @@ def main():
                 "vaapi_flags_sandbox_on",
                 args.chrome,
                 [
-                    "--enable-features=AcceleratedVideoEncoder,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks",
+                    "--enable-features=AcceleratedVideoEncoder,ChromeOSHWVBREncoding,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiIgnoreDriverChecks",
                     "--ignore-gpu-blocklist",
                 ],
                 clips, port, work, 9338,

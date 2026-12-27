@@ -339,7 +339,7 @@ static VAStatus vsp_QueryConfigProfiles(VADriverContextP ctx,
 
 static bool enc_available(VAProfile profile)
 {
-	return profile == VAProfileH264ConstrainedBaseline &&
+	return (profile == VAProfileH264ConstrainedBaseline || profile == VAProfileH264Main) &&
 	       access("/usr/lib/p30/vsp/libomx_avcenc_hw_sprd.so", R_OK) == 0;
 }
 
@@ -394,7 +394,7 @@ static VAStatus vsp_GetConfigAttributes(VADriverContextP ctx,
 			unsigned v = VA_ATTRIB_NOT_SUPPORTED;
 			switch (attrib_list[i].type) {
 			case VAConfigAttribRTFormat: v = VA_RT_FORMAT_YUV420; break;
-			case VAConfigAttribRateControl: v = VA_RC_CBR; break;
+			case VAConfigAttribRateControl: v = VA_RC_CBR | VA_RC_VBR; break;
 			case VAConfigAttribEncPackedHeaders: v = 0; break;
 			case VAConfigAttribEncMaxRefFrames: v = 1; break;
 			case VAConfigAttribEncMaxSlices: v = 1; break;
@@ -439,6 +439,7 @@ static VAStatus vsp_CreateConfig(VADriverContextP ctx,
 	struct vsp_driver_data *drv = ctx->pDriverData;
 	enum vsp_codec_id codec = vsp_profile_to_codec(profile);
 	uint32_t rt_format = VA_RT_FORMAT_YUV420;
+	bool vbr = false;
 	int i;
 
 	if (!config_id || (num_attribs > 0 && !attrib_list))
@@ -448,9 +449,11 @@ static VAStatus vsp_CreateConfig(VADriverContextP ctx,
 		return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
 	for (i = 0; i < num_attribs; i++) {
-		if (entrypoint == VAEntrypointEncSlice && attrib_list[i].type == VAConfigAttribRateControl &&
-		    attrib_list[i].value != VA_RC_CBR)
-			return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+		if (entrypoint == VAEntrypointEncSlice && attrib_list[i].type == VAConfigAttribRateControl) {
+			if (attrib_list[i].value != VA_RC_CBR && attrib_list[i].value != VA_RC_VBR)
+				return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+			vbr = attrib_list[i].value == VA_RC_VBR;
+		}
 		if (attrib_list[i].type == VAConfigAttribRTFormat) {
 			if (!(attrib_list[i].value & VA_RT_FORMAT_YUV420))
 				return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
@@ -473,6 +476,7 @@ static VAStatus vsp_CreateConfig(VADriverContextP ctx,
 			cfg->entrypoint = entrypoint;
 			cfg->codec = codec;
 			cfg->rt_format = rt_format;
+			cfg->vbr = vbr;
 			*config_id = cfg->id;
 			pthread_mutex_unlock(&drv->lock);
 			return VA_STATUS_SUCCESS;
@@ -524,6 +528,11 @@ static VAStatus vsp_QueryConfigAttributes(VADriverContextP ctx,
 	attrib_list[0].type = VAConfigAttribRTFormat;
 	attrib_list[0].value = cfg->rt_format;
 	*num_attribs = 1;
+	if (cfg->entrypoint == VAEntrypointEncSlice) {
+		attrib_list[1].type = VAConfigAttribRateControl;
+		attrib_list[1].value = cfg->vbr ? VA_RC_VBR : VA_RC_CBR;
+		*num_attribs = 2;
+	}
 
 	pthread_mutex_unlock(&drv->lock);
 	return VA_STATUS_SUCCESS;
@@ -968,6 +977,7 @@ static VAStatus vsp_CreateContext(VADriverContextP ctx,
 			vctx->config_id = config_id;
 			vctx->encoding = cfg->entrypoint == VAEntrypointEncSlice;
 			vctx->profile = cfg->profile;
+			vctx->vbr = cfg->vbr;
 			vctx->codec = cfg->codec;
 			vctx->picture_width = (uint32_t)picture_width;
 			vctx->picture_height = (uint32_t)picture_height;
@@ -1376,6 +1386,17 @@ static VAStatus vsp_RenderPicture(VADriverContextP ctx,
 				vctx->bitrate = seq->bits_per_second;
 				if (seq->num_units_in_tick)
 					vctx->fps = seq->time_scale / seq->num_units_in_tick / 2;
+			} else if (buf->type == VAEncMiscParameterBufferType &&
+				   buf->alloc_size >= sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterRateControl)) {
+				VAEncMiscParameterBuffer *misc = buf->data;
+				if (misc->type == VAEncMiscParameterTypeRateControl) {
+					VAEncMiscParameterRateControl *rc = (void *)misc->data;
+					unsigned pct = rc->target_percentage;
+					if (!pct || pct > 100)
+						pct = 100;
+					vctx->peak = rc->bits_per_second;
+					vctx->target = vctx->vbr ? (uint64_t)vctx->peak * pct / 100 : vctx->peak;
+				}
 			}
 			continue;
 		}
@@ -2279,7 +2300,9 @@ static VAStatus vsp_EndPicture(VADriverContextP ctx, VAContextID context)
 				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 				int n = vsp_enc_frame(&vctx->encoder, surf->width, surf->height,
 					src, surf->stride, surf->uv_offset, surf->alloc_size,
-					out->data, out->alloc_size, vctx->bitrate, vctx->fps, vctx->idr);
+					out->data, out->alloc_size, vctx->target ? vctx->target : vctx->bitrate,
+					vctx->fps, vctx->idr, vctx->vbr, vctx->peak,
+					vctx->profile == VAProfileH264Main);
 				vsp_backend_dmabuf_sync(surf->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 				munmap(src, surf->alloc_size);
 				if (n > 0) {

@@ -92,6 +92,7 @@ struct vsp_config {
 	VAEntrypoint entrypoint;
 	enum vsp_codec_id codec;
 	uint32_t rt_format;
+	bool vbr;
 };
 
 struct vsp_surface {
@@ -180,7 +181,8 @@ struct vsp_context {
 	/* Hardware decode session (NULL until initialized on first decode) */
 	struct vsp_hw_session *hw;
 	bool encoding, idr;
-	unsigned bitrate, fps;
+	unsigned bitrate, fps, peak, target;
+	bool vbr;
 	VABufferID coded;
 	struct vsp_encoder *encoder;
 	struct h264_annexb_buf annexb_buf;

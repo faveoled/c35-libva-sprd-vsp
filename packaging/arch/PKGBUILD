@@ -1,7 +1,7 @@
 # Maintainer: Teclast P30 Mainline Linux Project
 pkgname=libva-sprd-vsp
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='VA-API hardware video decode and H.264 encode driver for UNISOC UMS9230 (VSP IP20)'
 arch=('aarch64')
 license=('MIT')

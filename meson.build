@@ -76,3 +76,10 @@ if get_option('build_tests')
   )
   test('hevc_bitstream', test_hevc)
 endif
+
+parsers = dependency('gstreamer-codecparsers-1.0', version : '>=1.28',
+                     required : get_option('hevc_inline'))
+if parsers.found()
+  executable('p30-hevc-inline', 'tools/p30-hevc-inline.c',
+             dependencies : parsers, install : true)
+endif

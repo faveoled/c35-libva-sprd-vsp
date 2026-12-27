@@ -283,3 +283,28 @@ On existing P30 installations with /usr/lib/dri aliases pointing into
 /usr/lib/aarch64-linux-gnu/dri, build the driver package from packaging/arch
 with `P30_DRIVER_DIR=/usr/lib/aarch64-linux-gnu/dri makepkg`. On a stock Arch
 layout, use the default directory. Keep your previous package for rollback.
+
+## HEVC Main streams with SPS reference sets
+
+Arch release 0.1.0-7 includes `p30-hevc-inline`. For other builds enable
+`-Dhevc_inline=enabled` with GStreamer codec parsers 1.28 or newer.
+VA-API omits the SPS reference lists. This filter runs before VA-API,
+expands them into slice headers and copies the coded picture data.
+It accepts Annex B video on stdin and emits Annex B video on stdout.
+Use a new output file and keep the source.
+
+```bash
+set -o pipefail
+ffmpeg -v error -i input.mkv -map 0:v:0 -c:v copy -bsf:v hevc_mp4toannexb -f hevc - |
+  p30-hevc-inline > inline.hevc
+LIBVA_DRIVER_NAME=sprd_vsp mpv --hwdec=vaapi inline.hevc
+```
+
+The raw video file has no audio, subtitles or container timestamps.
+This is an explicit preprocessing step. Browser playback is unchanged.
+For SPS reference expansion use single-layer 8-bit 4:2:0 Main with one
+temporal layer and one slice per picture. Custom SPS scaling lists and
+long-term references are unsupported. Discard partial output on error.
+The filter does not repair missing frames in a damaged source.
+Run `P30_TEST_VAAPI=1 bash tests/test_hevc_inline.sh` to compare decoded
+frames with FFmpeg and libx265 on the tablet.

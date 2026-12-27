@@ -1,11 +1,11 @@
 # Maintainer: Teclast P30 Mainline Linux Project
 pkgname=libva-sprd-vsp
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc='VA-API hardware video decode and H.264/HEVC encode driver for UNISOC UMS9230 (VSP IP20)'
 arch=('aarch64')
 license=('MIT')
-depends=('libva')
+depends=('libva' 'gst-plugins-bad-libs>=1.28')
 makedepends=('meson' 'ninja' 'linux-api-headers')
 
 options=(!debug)
@@ -13,7 +13,7 @@ options=(!debug)
 build() {
   arch-meson "$startdir/../.." build \
     -Ddriver_dir="${P30_DRIVER_DIR:-/usr/lib/dri}" -Dinstall_symlinks=true \
-    -Dbuild_tests=true
+    -Dbuild_tests=true -Dhevc_inline=enabled
   meson compile -C build
 }
 

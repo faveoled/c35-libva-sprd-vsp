@@ -21,3 +21,6 @@ option('build_tests',
   value : true,
   description : 'Build host unit tests',
 )
+
+option('hevc_inline', type : 'feature', value : 'disabled',
+       description : 'Build the Annex B short-term RPS filter')

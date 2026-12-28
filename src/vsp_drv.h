@@ -119,6 +119,12 @@ struct vsp_surface {
 	void *cpu_map;
 	bool is_uncached;
 	bool imported_fd;
+	bool exported;
+	/* Native VSP reference when a previously exported layout differs. */
+	int native_fd;
+	bool native_uncached;
+	void *native_map;
+	uint32_t native_stride, native_uv;
 
 	VASurfaceStatus status;
 	uint64_t frame_seq;

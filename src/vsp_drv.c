@@ -237,6 +237,10 @@ static void vsp_surface_release_locked(struct vsp_surface *surf)
 {
 	if (!surf || !surf->in_use)
 		return;
+	if (surf->native_map)
+		munmap(surf->native_map, surf->alloc_size);
+	if (surf->native_fd >= 0)
+		close(surf->native_fd);
 	if (surf->cpu_map && surf->cpu_map != MAP_FAILED) {
 		munmap(surf->cpu_map, surf->alloc_size);
 		surf->cpu_map = NULL;
@@ -270,22 +274,83 @@ static void vsp_context_clear_picture_locked(struct vsp_context *ctx){
 	ctx->num_slice_data_bufs = 0;
 }
 
-/*
- * Fix up the exported NV12 layout for the codec that actually decodes into
- * this surface.  The DMA-BUF is always allocated for the 64-aligned
- * geometry; H.264 only fills a 16-aligned region at the start of it.
- */
-static void vsp_set_surface_layout(struct vsp_surface *surf, uint32_t align)
+/* PRIME clients can export before the first picture. Their pitch and UV
+ * offset then remain fixed for the lifetime of that buffer. Never repack
+ * in place: the firmware may still use this picture as a reference. */
+static int vsp_prepare_target(struct vsp_driver_data *drv, struct vsp_surface *s,
+			      uint32_t align,
+			      struct vsp_hw_surface_desc *target)
 {
-	uint32_t stride, coded_h;
+	uint32_t pitch = VSP_ALIGN(s->width, align);
+	uint32_t uv = pitch * VSP_ALIGN(s->height, align);
 
-	if (!surf || (align != 16U && align != 32U && align != 64U))
-		return;
-	stride = VSP_ALIGN(surf->width, align);
-	coded_h = VSP_ALIGN(surf->height, align);
-	surf->layout_align = align;
-	surf->stride = stride;
-	surf->uv_offset = stride * coded_h;
+	if (!s->exported) {
+		s->stride = pitch;
+		s->uv_offset = uv;
+		s->layout_align = align;
+	} else if (s->native_fd < 0 && (s->stride != pitch || s->uv_offset != uv)) {
+		if (vsp_backend_dmabuf_alloc(s->alloc_size, &s->native_fd,
+					     &s->native_uncached))
+			return -1;
+		/* A late export followed by a CTB change may already have a
+		 * mapping under this surface ID. Retire it before switching fds.
+		 * The backend defers release of pictures still referenced. */
+		for (int c = 0; c < VSP_MAX_CONTEXTS; c++) {
+			if (drv->contexts[c].in_use && drv->contexts[c].hw)
+				vsp_hw_unmap_surface(drv->contexts[c].hw, s->id);
+		}
+	}
+	s->native_stride = pitch;
+	s->native_uv = uv;
+	target->surface_id = s->id;
+	target->dmabuf_fd = s->native_fd < 0 ? s->dmabuf_fd : s->native_fd;
+	target->alloc_size = s->alloc_size;
+	target->is_uncached = s->native_fd < 0 ? s->is_uncached : s->native_uncached;
+	return 0;
+}
+
+static int vsp_present_native(struct vsp_surface *s)
+{
+	uint8_t *dst, *src;
+	uint32_t y, rows = (s->height + 1) / 2, width = (s->width + 1) & ~1U;
+	int ret = 0;
+
+	if (!s->native_map) {
+		void *map = mmap(NULL, s->alloc_size, PROT_READ, MAP_SHARED, s->native_fd, 0);
+		if (map == MAP_FAILED)
+			return -1;
+		s->native_map = map;
+	}
+	if (!s->cpu_map) {
+		void *map = mmap(NULL, s->alloc_size, PROT_READ | PROT_WRITE,
+				 MAP_SHARED, s->dmabuf_fd, 0);
+		if (map == MAP_FAILED)
+			return -1;
+		s->cpu_map = map;
+	}
+	if (!s->native_uncached &&
+	    vsp_backend_dmabuf_sync(s->native_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ))
+		return -1;
+	if (!s->is_uncached &&
+	    vsp_backend_dmabuf_sync(s->dmabuf_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE)) {
+		ret = -1;
+		goto end_read;
+	}
+	dst = s->cpu_map;
+	src = s->native_map;
+	for (y = 0; y < s->height; y++)
+		memcpy(dst + y * s->stride, src + y * s->native_stride, s->width);
+	for (y = 0; y < rows; y++)
+		memcpy(dst + s->uv_offset + y * s->stride,
+		       src + s->native_uv + y * s->native_stride, width);
+	if (!s->is_uncached &&
+	    vsp_backend_dmabuf_sync(s->dmabuf_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE))
+		ret = -1;
+end_read:
+	if (!s->native_uncached &&
+	    vsp_backend_dmabuf_sync(s->native_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ))
+		ret = -1;
+	return ret;
 }
 
 static void vsp_context_release_locked(struct vsp_context *ctx)
@@ -682,7 +747,7 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 	 *   HEVC : stride = ALIGN(w,64), UV at stride*ALIGN(h,64)
 	 *          (verified: 1280x720 -> 1280x768, 1920x1080 -> 1920x1088)
 	 * The layout actually exported to the client is set by the decoding
-	 * codec in vsp_set_surface_layout().
+	 * codec in vsp_prepare_target().
 	 */
 	coded_w = VSP_ALIGN(width, 64U);
 	coded_h = VSP_ALIGN(height, 64U);
@@ -758,6 +823,7 @@ static VAStatus vsp_CreateSurfaces2(VADriverContextP ctx,
 		surf->uv_offset = uv_offset;
 		surf->rt_format = format;
 		surf->fourcc = fourcc;
+		surf->native_fd = -1;
 		surf->imported_fd = external != NULL;
 		surf->dmabuf_fd = dmabuf_fd;
 		surf->alloc_size = alloc_size;
@@ -904,6 +970,7 @@ static VAStatus vsp_ExportSurfaceHandle(VADriverContextP ctx,
 		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 
+	surf->exported = true;
 	memset(desc, 0, sizeof(*desc));
 	desc->fourcc = VA_FOURCC_NV12;
 	desc->width = surf->width;
@@ -1663,11 +1730,8 @@ static VAStatus vsp_decode_h264_locked(struct vsp_driver_data *drv,
 		return VA_STATUS_ERROR_OPERATION_FAILED;
 	}
 
-	target_desc.surface_id = surf->id;
-	target_desc.dmabuf_fd = surf->dmabuf_fd;
-	target_desc.alloc_size = surf->alloc_size;
-	target_desc.is_uncached = surf->is_uncached;
-	vsp_set_surface_layout(surf, 16U);
+	if (vsp_prepare_target(drv, surf, 16U, &target_desc))
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
 	vctx->decoded_frames++;
 	rc = vsp_hw_decode(vctx->hw, &target_desc,
@@ -2062,10 +2126,6 @@ static VAStatus vsp_decode_hevc_locked(struct vsp_driver_data *drv,
 	if (slices != stack_slices)
 		free(slices);
 
-	target_desc.surface_id = surf->id;
-	target_desc.dmabuf_fd = surf->dmabuf_fd;
-	target_desc.alloc_size = surf->alloc_size;
-	target_desc.is_uncached = surf->is_uncached;
 	/*
 	 * VSP IP20 aligns HEVC output stride and coded height (UV plane offset)
 	 * to the stream's CTB size (16, 32, or 64), not unconditionally 64:
@@ -2078,7 +2138,8 @@ static VAStatus vsp_decode_hevc_locked(struct vsp_driver_data *drv,
 					(unsigned int)pic->log2_diff_max_min_luma_coding_block_size;
 		uint32_t hevc_align = (log2_ctb >= 4U && log2_ctb <= 6U) ? (1U << log2_ctb) : 64U;
 
-		vsp_set_surface_layout(surf, hevc_align);
+		if (vsp_prepare_target(drv, surf, hevc_align, &target_desc))
+			return VA_STATUS_ERROR_ALLOCATION_FAILED;
 	}
 
 	vctx->decoded_frames++;
@@ -2314,11 +2375,8 @@ static VAStatus vsp_decode_vpx_locked(struct vsp_driver_data *drv,
 			payload_len > 7 ? payload[7] : 0);
 	}
 
-	target_desc.surface_id = surf->id;
-	target_desc.dmabuf_fd = surf->dmabuf_fd;
-	target_desc.alloc_size = surf->alloc_size;
-	target_desc.is_uncached = surf->is_uncached;
-	vsp_set_surface_layout(surf, is_vp9 ? 64U : 16U);
+	if (vsp_prepare_target(drv, surf, is_vp9 ? 64U : 16U, &target_desc))
+		return VA_STATUS_ERROR_ALLOCATION_FAILED;
 
 	vctx->decoded_frames++;
 	rc = vsp_hw_decode(vctx->hw, &target_desc, payload, payload_len,
@@ -2400,6 +2458,9 @@ static VAStatus vsp_EndPicture(VADriverContextP ctx, VAContextID context)
 		break;
 	}
 
+	if (!vctx->encoding && status == VA_STATUS_SUCCESS && surf->native_fd >= 0 &&
+	    vsp_present_native(surf))
+		status = VA_STATUS_ERROR_OPERATION_FAILED;
 	surf->status = VASurfaceReady;
 	vsp_context_clear_picture_locked(vctx);
 	pthread_mutex_unlock(&drv->lock);

@@ -10,7 +10,7 @@ Requires a mainline kernel exposing `/dev/sprd_vsp`, the VSP IOMMU domain and `/
 - **HEVC / H.265 Main decode** (`VAProfileHEVCMain`) via VPS/SPS/PPS reconstruction (`src/hevc_bitstream.c`). Only streams that code their short-term reference picture set inline in each slice header are reconstructible — VA-API does not expose RPS contents, so an SPS-carried RPS is rejected with `VA_STATUS_ERROR_UNSUPPORTED_PROFILE` instead of decoding garbage. Output geometry follows the stream's CTB size (16/32/64), not a fixed 64.
 - **VP8 decode** (`VAProfileVP8Version0_3`) and **VP9 Profile 0** (`VAProfileVP9Profile0`) as whole-frame submissions to `libomx_vpxdec_hw_sprd.so` / `libomx_vp9dec_hw_sprd.so`. The frontend accepts Chromium whole-frame buffers with a 3- or 10-byte header offset and rebuilds the VP8 uncompressed frame tag that FFmpeg strips and derives `first_part_size` from the token-partition sizes.
 - All four codecs are advertised automatically whenever their vendor `.so` plus `libp30.so` are present; no `P30_VSP_ENABLE_WIP` is needed any more.
-- **Zero-copy NV12 DMA-BUF output**: surfaces are allocated directly from `/dev/dma_heap/system-uncached` (with fallback to `/dev/dma_heap/system`), mapped into `/dev/sprd_vsp` IOVA (`[0x20000000, 0x30000000)`), and exported via `vaExportSurfaceHandle(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)` as linear `DRM_FORMAT_NV12` (both composed 1-layer and separate 2-layer `R8` + `GR88` modes) for Panfrost / Wayland zero-copy presentation.
+- **NV12 DMA-BUF output** keeps the pitch and UV offset stable after PRIME export. Matching layouts use direct output. For a mismatch, the VSP decodes to a separate reference buffer and the CPU copies visible rows into the exported layout. This avoids green bands and shifted chroma in Chromium-based players.
 - **CPU readback fallback**: implements `vaDeriveImage` / `vaGetImage` (`VA_FOURCC_NV12`) for tools such as `ffmpeg -hwaccel vaapi ... -f null -`.
 - **Runtime vendor codec probing**: probes `$P30_VSP_LIB_DIR` (default `/usr/lib/p30/vsp`) at `vaInitialize()` time for `libp30.so` and `libomx_*dec_hw_sprd.so`; each codec is advertised only when its own library is present.
 - **Multi-minor ABI exports**: exports `VA_DRIVER_INIT_FUNC` along with ABI-compatible entry points for VA-API 1.14, 1.17, 1.18, 1.20, and 1.22.
@@ -308,3 +308,17 @@ long-term references are unsupported. Discard partial output on error.
 The filter does not repair missing frames in a damaged source.
 Run `P30_TEST_VAAPI=1 bash tests/test_hevc_inline.sh` to compare decoded
 frames with FFmpeg and libx265 on the tablet.
+
+### Browser color regression test
+
+Run in the P30 Wayland session with the same GBM environment as the desktop launcher.
+Use an absolute executable path. The test needs FFmpeg with libx264, libx265 and libvpx.
+
+```sh
+python3 tests/p30_browser_vaapi_test.py --bars --chrome /path/to/Thorium.AppImage
+```
+
+The test embeds local SMPTE bars and compares software and hardware canvas samples
+at 854×480, 960×540, 1280×720 and 1920×1080 for H.264, HEVC, VP8 and VP9.
+Hardware runs require platform decoding, VSP interrupts and a maximum channel
+difference of 45 or less across the 64×36 sample grid.

@@ -227,7 +227,7 @@ def start_http_server(root_dir, reports_dict, report_event):
     return srv, port
 
 
-def generate_clips(work_dir):
+def generate_clips(work_dir, bars=False):
     clips = [
         ("h264_720", "clip_h264_720.mp4", "1280x720", [
             "-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
@@ -252,11 +252,17 @@ def generate_clips(work_dir):
         ]),
     ]
     out = []
+    if bars:
+        clips = [(name.split("_")[0]+"_"+size, size+"_"+fname, size, enc)
+                 for size in ("1280x720", "854x480", "960x540", "1920x1080")
+                 for name, fname, _, enc in clips[:4]]
     for name, fname, size, enc in clips:
+        source = (f"smptebars=size={size}:rate=10:duration=1" if bars else
+                  f"testsrc2=size={size}:rate=30:duration=4")
         fpath = os.path.join(work_dir, fname)
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30:duration=4",
+            "-f", "lavfi", "-i", source,
             *enc, fpath,
         ]
         subprocess.run(cmd, check=True)
@@ -321,6 +327,16 @@ if (autoReportMs > 0) {
 }
 </script></body></html>
 """
+    if bars:
+        html = html.replace("return {nonBlack, distinct:",
+                            "return {rgb:btoa(String.fromCharCode(...d)),nonBlack, distinct:")
+        for name, fname in out:
+            mime = "video/webm" if fname.endswith(".webm") else "video/mp4"
+            with open(os.path.join(work_dir, fname), "rb") as f:
+                data = base64.b64encode(f.read()).decode()
+            page = html.replace("p.get('src') || ''", repr(f"data:{mime};base64,{data}"))
+            with open(os.path.join(work_dir, name + ".html"), "w", encoding="utf8") as f:
+                f.write(page)
     with open(os.path.join(work_dir, "player.html"), "w", encoding="utf-8") as f:
         f.write(html)
     return out
@@ -360,7 +376,7 @@ def wait_cdp_ws(port, timeout=20.0):
     raise TimeoutError("Chrome CDP endpoint did not come up")
 
 
-def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_dir, cdp_port):
+def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_dir, cdp_port, bars=None):
     print(f"\n================================================================")
     print(f"Chrome Test Mode: {mode_label} (LIBVA_DRIVER_NAME unset -> auto-probe)")
     print(f"Extra flags: {' '.join(extra_flags) if extra_flags else '(none)'}")
@@ -379,7 +395,7 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
     cmd = [
         chrome_bin,
         f"--remote-debugging-port={cdp_port}",
-        "--remote-allow-origins=*",
+        "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={profile}",
         "--ozone-platform=wayland",
         "--autoplay-policy=no-user-gesture-required",
@@ -408,11 +424,14 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
             cdp.events.clear()
             irq0 = read_vsp_irqs()
             url = f"http://127.0.0.1:{http_port}/player.html?src=/{fname}&tag={name}"
+            if bars is not None:
+                from pathlib import Path
+                url = (Path(work_dir) / (name + ".html")).as_uri()
             cdp.call("Page.navigate", {"url": url})
             # Four-second, 30 fps clips. Cross the first loop boundary:
             # the P5Y6 HEVC decoder previously crashed on the next IDR.
             loop_test = name in ("hevc_720", "vp8_720")
-            cdp.pump(10.0 if loop_test else 3.6)
+            cdp.pump(2.5 if bars is not None else (10.0 if loop_test else 3.6))
             st = cdp.call("Runtime.evaluate", {
                 "expression": "window.__collectStats ? window.__collectStats() : null",
                 "returnByValue": True,
@@ -427,6 +446,20 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
             hw_ok = (str(is_plat).lower() == "true" and irq_delta > 0
                      and val.get("total", 0) > (120 if loop_test else 0)
                      and px.get("ok") and not val.get("err"))
+            if bars is not None:
+                rgb = base64.b64decode(px.get("rgb", ""))
+                if len(rgb) != 64 * 36 * 4 or val.get("err") or not px.get("ok"):
+                    raise RuntimeError(f"{name}: invalid canvas or playback failed")
+                if mode_label == "reference":
+                    if str(is_plat).lower() != "false":
+                        raise RuntimeError(f"{name}: software reference unavailable")
+                    bars[name] = rgb
+                else:
+                    diff = max(abs(a-b) for a,b in zip(rgb, bars[name]))
+                    if not hw_ok or diff > 45:
+                        raise RuntimeError(f"{name}: hardware={hw_ok}, max channel error={diff}")
+                print(mode_label, name, dec_name, "OK")
+                continue
             tag = "HW_PASS" if hw_ok else "SW_OR_FAIL"
             print(
                 f"  [{tag:10s}] {name:9s}: decoder={dec_name:18s} plat={str(is_plat):5s} "
@@ -434,6 +467,9 @@ def run_chrome_mode(mode_label, chrome_bin, extra_flags, clips, http_port, work_
                 f"px_ok={px.get('ok')} (colors={px.get('distinct', 0)}) "
                 f"vsp_irq=+{irq_delta:<4d} err={val.get('err')}"
             )
+        if bars is not None:
+            cdp.close()
+            return
         # Prefer-hardware is a WebCodecs hint, not evidence of VSP activity.
         # Stop playback first so decoding cannot inflate the encoder IRQ count.
         cdp.call("Runtime.evaluate", {"expression":
@@ -595,6 +631,7 @@ def main():
     ap.add_argument("--chrome", default="/usr/bin/google-chrome-stable")
     ap.add_argument("--firefox", default="/usr/bin/firefox-esr")
     ap.add_argument("--only", choices=["all", "chrome", "firefox"], default="all")
+    ap.add_argument("--bars", action="store_true", help="Compare Chromium hardware and software SMPTE bars")
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix="p30-browser-vaapi-")
@@ -602,6 +639,13 @@ def main():
     report_ev = threading.Event()
     srv = None
     try:
+        if args.bars:
+            clips = generate_clips(work, bars=True)
+            refs = {}
+            for label, flags, port in [("reference", ["--disable-accelerated-video-decode"], 9446),
+                                       ("hardware", [], 9447)]:
+                run_chrome_mode(label, args.chrome, flags, clips, None, work, port, bars=refs)
+            return
         print("Generating 720p & 1080p test clips (H.264, VP9, HEVC, VP8)...")
         clips = generate_clips(work)
         srv, port = start_http_server(work, reports, report_ev)

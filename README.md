@@ -4,6 +4,20 @@ Standalone, open-source (MIT) VA-API (`libva`) hardware video decode driver for 
 
 Requires a mainline kernel exposing `/dev/sprd_vsp`, the VSP IOMMU domain and `/dev/dma_heap/system-uncached` (see the companion kernel patch series). The non-free vendor codec libraries are **not** included in this repository; you must provide them from your own device firmware.
 
+## P30 playback limits and regression test
+
+The decoder advertises up to 1920×1088 for 8-bit H.264, HEVC Main, VP8 and VP9 Profile 0.
+AV1 and 4K require software decoding. On Thorium 159, AV1 used dav1d and 4K VP9 used libvpx.
+AVC and HEVC allocate scratch space on demand. Sessions release surplus idle picture mappings
+between frames to reduce pressure on the shared 256 MiB VSP address range.
+
+Run on the tablet with the installed driver and a free render node.
+
+```sh
+cc tests/test_decode_caps.c -o /tmp/p30-decode-caps -lva -lva-drm
+LIBVA_DRIVER_NAME=sprd_vsp /tmp/p30-decode-caps
+```
+
 ## Features
 
 - **H.264 / AVC decode** (`VAProfileH264ConstrainedBaseline`, `VAProfileH264Main`, `VAProfileH264High`) via VA-API stateless-to-Annex-B SPS/PPS reconstruction (`src/h264_bitstream.c`) and UNISOC VSP IP20 backend (`src/vsp_backend.c`).

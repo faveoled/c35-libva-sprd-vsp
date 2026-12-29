@@ -487,6 +487,12 @@ static VAStatus vsp_GetConfigAttributes(VADriverContextP ctx,
 		case VAConfigAttribDecProcessing:
 			attrib_list[i].value = VA_DEC_PROCESSING_NONE;
 			break;
+		case VAConfigAttribMaxPictureWidth:
+			attrib_list[i].value = VSP_MAX_WIDTH;
+			break;
+		case VAConfigAttribMaxPictureHeight:
+			attrib_list[i].value = VSP_MAX_HEIGHT;
+			break;
 		default:
 			attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
 			break;
@@ -1037,6 +1043,13 @@ static VAStatus vsp_CreateContext(VADriverContextP ctx,
 	if (!cfg) {
 		pthread_mutex_unlock(&drv->lock);
 		return VA_STATUS_ERROR_INVALID_CONFIG;
+	}
+
+	/* Clients may create the decoder before allocating any surfaces. */
+	if (cfg->entrypoint == VAEntrypointVLD &&
+	    (picture_width > VSP_MAX_WIDTH || picture_height > VSP_MAX_HEIGHT)) {
+		pthread_mutex_unlock(&drv->lock);
+		return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
 	}
 
 	for (i = 0; i < VSP_MAX_CONTEXTS; i++) {

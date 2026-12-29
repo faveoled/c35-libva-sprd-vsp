@@ -245,6 +245,7 @@ struct vsp_hw_session {
 	/* Workspace DMA-BUFs mapped into vsp_fd */
 	struct vsp_dma_buf bitstream;
 	struct vsp_dma_buf extra;
+	size_t extra_limit;
 	struct vsp_dma_buf mv;
 	/*
 	 * Motion-vector scratch.  The vendor asks for a fresh block once per
@@ -552,6 +553,16 @@ static int cb_alloc_extra(void *opaque, uint32_t size)
 	if (!s)
 		return -1;
 
+	/* The VSP aperture is shared by all players. AVC/HEVC tell us the
+	 * actual size before DecMemInit. Keep a live mapping stable, even
+	 * when a later request exceeds it. Never resize an active DMA buffer. */
+	if (!s->ops->mem_init_at_create && !s->extra.mapped_vsp &&
+	    size && size <= s->extra_limit) {
+		if (vsp_dma_buf_init(s, &s->extra, size) < 0) {
+			s->callback_errors++;
+			return -1;
+		}
+	}
 	backend_log(s, 2, "cb_alloc_extra request=%u (capacity=%zu)", size, s->extra.size);
 	if (size == 0 || (size_t)size > s->extra.size || s->extra.iova == 0) {
 		s->callback_errors++;
@@ -594,15 +605,9 @@ static int cb_alloc_extra(void *opaque, uint32_t size)
  * callback and never releases it, so each arena is used as a ring: blocks
  * are handed out back to back and the cursor restarts once the next one
  * would overrun.  The request size is constant for a given resolution
- * (~640 KiB at 1080p H.264, ~160 KiB at 1080p HEVC), so the 32 MiB arena
- * holds ~50 pictures and a block is only overwritten ~50 pictures later.
- * That is far beyond the 16-entry DPB, so even the temporal-direct
- * co-located motion vectors of a reference picture are never clobbered
- * while a picture that needs them can still be decoded.
- *
- * A request too large for the primary arena (a frame bigger than the size
- * picked at create time) gets an additional segment sized for at least
- * VSP_MV_MIN_BLOCKS pictures, which keeps the same reuse distance.
+ * (~640 KiB at 1080p H.264, ~160 KiB at 1080p HEVC). Allocate a
+ * 32-picture ring on the first callback, twice the 16-entry DPB.
+ * Additional segments remain available for larger requests.
  */
 static int mv_arena_alloc(struct vsp_dma_buf *arena, size_t *used,
 			  size_t aligned, uint64_t *out_iova)
@@ -629,6 +634,13 @@ static int cb_alloc_mv(void *opaque, uint32_t size, uint64_t *out_iova)
 
 	aligned = (size_t)VSP_PAGE_ALIGN(size);
 
+	if (!s->mv.mapped_vsp) {
+		if (aligned > (32U << 20) / 32 ||
+		    vsp_dma_buf_init(s, &s->mv, aligned * 32) < 0) {
+			s->callback_errors++;
+			return -1;
+		}
+	}
 	if (mv_arena_alloc(&s->mv, &s->mv_used, aligned, out_iova) == 0)
 		goto out;
 
@@ -681,6 +693,21 @@ static struct vsp_pic_slot *get_or_map_surface_slot(struct vsp_hw_session *s,
 			free_slot = sl;
 	}
 
+	/* A VA surface owns its DMA-BUF independently of the decoder.
+	 * Between completed frames retain only two idle mappings per
+	 * session. Never evict a vendor reference or pending release. */
+	if (s->bind_count && !s->callback_errors) {
+		unsigned idle = 0;
+		for (i = 0; i < VSP_MAX_PICTURE_SLOTS; i++) {
+			struct vsp_pic_slot *sl = &s->slots[i];
+			if (sl->in_use && !sl->ref_count && !sl->deferred_free &&
+			    ++idle > 2) {
+				release_pic_slot(s, sl);
+				if (!free_slot)
+					free_slot = sl;
+			}
+		}
+	}
 	if (!free_slot) {
 		backend_log(s, 1, "picture slot table full (%d slots)", VSP_MAX_PICTURE_SLOTS);
 		return NULL;
@@ -798,48 +825,44 @@ static int vsp_session_alloc_workspace(struct vsp_hw_session *s,
 				       const struct vsp_hw_config *cfg)
 {
 	uint64_t pixels = (uint64_t)cfg->width * (uint64_t)cfg->height;
-	size_t bs_size, extra_size, mv_size = 0;
+	size_t bs_size, extra_size;
 	int rc;
 
 	if (s->codec == VSP_HW_CODEC_HEVC) {
-		/* Matches src/vsp/hevc_smoke.py: stream 1 MiB, extra 64/4 MiB,
-		 * MV 16/2 MiB depending on whether the frame exceeds 320x256. */
+		/* Matches src/vsp/hevc_smoke.py: stream 1 MiB,
+		 * extra memory capped at 64/4 MiB. */
 		bool high_res = pixels > 320ULL * 256ULL;
 
 		bs_size = 1U << 20;
 		extra_size = high_res ? 64U << 20 : 4U << 20;
-		mv_size = high_res ? 16U << 20 : 2U << 20;
 	} else if (s->codec == VSP_HW_CODEC_VP9) {
 		/* Matches src/vsp/vp9_smoke.py: 16 MiB uncached external arena for <=720p,
 		 * 32 MiB for 1080p; no separate MV arena. */
 		bs_size = (pixels > 1280ULL * 720ULL) ? (2U << 20) : (1U << 20);
 		extra_size = (pixels > 1280ULL * 720ULL) ? (32U << 20) : (16U << 20);
-		mv_size = 0;
 	} else if (s->codec == VSP_HW_CODEC_VP8) {
 		/* Matches src/vsp/vp8_smoke.py: 4 MiB external arena for <=320x256,
 		 * scaled up for 720p/1080p; no separate MV arena. */
 		bs_size = (pixels > 1280ULL * 720ULL) ? (2U << 20) : (1U << 20);
 		extra_size = (pixels > 1280ULL * 720ULL) ? (16U << 20) :
 			     (pixels > 320ULL * 256ULL)  ? (8U << 20)  : (4U << 20);
-		mv_size = 0;
 	} else if (pixels > 1280ULL * 720ULL) {
 		bs_size = 2U << 20;
 		extra_size = 16U << 20;
-		mv_size = 32U << 20;
 	} else if (pixels > 320ULL * 256ULL) {
 		bs_size = 2U << 20;
 		extra_size = 8U << 20;
-		mv_size = 16U << 20;
 	} else {
 		bs_size = 1U << 20;
 		extra_size = 4U << 20;
-		mv_size = 4U << 20;
 	}
 
-	if ((rc = vsp_dma_buf_init(s, &s->bitstream, bs_size)) < 0 ||
-	    (rc = vsp_dma_buf_init(s, &s->extra, extra_size)) < 0)
+	s->extra_limit = extra_size;
+	rc = vsp_dma_buf_init(s, &s->bitstream, bs_size);
+	if (rc < 0 || !s->ops->mem_init_at_create)
 		return rc;
-	if (mv_size > 0 && (rc = vsp_dma_buf_init(s, &s->mv, mv_size)) < 0)
+	rc = vsp_dma_buf_init(s, &s->extra, extra_size);
+	if (rc < 0)
 		return rc;
 
 	if (s->codec == VSP_HW_CODEC_VP9 && !s->extra.is_uncached) {

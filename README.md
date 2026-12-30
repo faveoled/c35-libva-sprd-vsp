@@ -2,7 +2,8 @@
 
 0. CONFIG_SPRD_VSP=m
 1. Extract vendor hardware decode libs:
-system.img -> vendor.img (lpunpack) -> 
+system.img -> vendor.img (lpunpack) ->
+```
 /vendor/lib64/libomx_avcdec_hw_sprd.so
 /vendor/lib64/libomx_avcenc_hw_sprd.so
 /vendor/lib64/libomx_hevcdec_hw_sprd.so
@@ -10,9 +11,10 @@ system.img -> vendor.img (lpunpack) ->
 /vendor/lib64/libomx_m4vh263dec_hw_sprd.so
 /vendor/lib64/libomx_vp9dec_hw_sprd.so
 /vendor/lib64/libomx_vpxdec_hw_sprd.so
-2. prepare_decoder.py on each lib
-3. fix_android_relocs.py on each lib
-4. build bridge shim on device:
+```
+3. prepare_decoder.py on each lib
+4. fix_android_relocs.py on each lib
+5. build bridge shim on device:
 ```
 cc -shared -fPIC -O2 -Wall -Wextra vsp/tools/bridge.c -o libp30.so
 ```

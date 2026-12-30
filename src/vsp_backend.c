@@ -1138,18 +1138,13 @@ static int decode_single_nal(struct vsp_hw_session *s,
 		put_le32(inp + 0x10, (uint32_t)packet_len);
 
 		if (s->codec == VSP_HW_CODEC_HEVC) {
-			unsigned int nal_type = (unsigned int)(nal[0] >> 1) & 0x3fU;
-
 			/* H265DecDecode copies +0xbc to BSM_CFG0 as the buffer
-			 * capacity and reads +0xa0 as the caller's slice type.
-			 * 3 is the IDR value; +0xa1 must stay zero or slice
-			 * parsing is skipped (see hevc_smoke.py). */
-			/* Input flags needed by this build's H265DecDecode. */
+			 * capacity.  +0xa0 is the output pixel-format/AFBC switch
+			 * (`*(char *)(ctx + 0xe0e) = param_2[0x26]`): 0 = normal NV12,
+			 * 2 = AFBC; anything else makes the completion-status check
+			 * fail (vo->error_flag, rc=-5).  +0xa1 stays zero. */
 			put_le32(inp + 0xbc, (uint32_t)s->bitstream.size);
-			put_le32(inp + 0x18, 1);
-			put_le32(inp + 0x20, 1);
-			put_le32(inp + 0x28, 1);
-			inp[0xa0] = (nal_type == 19U || nal_type == 20U) ? 3U : 0U;
+			inp[0xa0] = 0;
 			inp[0xa1] = 0;
 			inp[0xa2] = 0;
 		} else {

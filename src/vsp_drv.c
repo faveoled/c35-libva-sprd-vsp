@@ -7,7 +7,9 @@
 #include "vsp_drv.h"
 
 #include <errno.h>
+#if defined(__GLIBC__)
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -48,17 +50,16 @@
  */
 static void vsp_crash_handler(int sig, siginfo_t *info, void *uctx)
 {
+#if defined(__GLIBC__)
 	void *frames[32];
 	int n;
+#endif
 
 	(void)uctx;
 	dprintf(2, "\nlibva-sprd-vsp: caught signal %d at %p\n", sig, info ? info->si_addr : NULL);
 #if defined(__GLIBC__)
 	n = backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
 	backtrace_symbols_fd(frames, n, 2);
-#else
-	n = 0;
-	(void)n;
 #endif
 	_exit(128 + sig);
 }

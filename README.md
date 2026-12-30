@@ -1,3 +1,58 @@
+# c35 guide
+
+0. CONFIG_SPRD_VSP=m
+1. Extract vendor hardware decode libs:
+system.img -> vendor.img (lpunpack) -> 
+/vendor/lib64/libomx_avcdec_hw_sprd.so
+/vendor/lib64/libomx_avcenc_hw_sprd.so
+/vendor/lib64/libomx_hevcdec_hw_sprd.so
+/vendor/lib64/libomx_hevcenc_hw_sprd.so
+/vendor/lib64/libomx_m4vh263dec_hw_sprd.so
+/vendor/lib64/libomx_vp9dec_hw_sprd.so
+/vendor/lib64/libomx_vpxdec_hw_sprd.so
+2. prepare_decoder.py on each lib
+3. fix_android_relocs.py on each lib
+4. build bridge shim on device:
+```
+cc -shared -fPIC -O2 -Wall -Wextra vsp/tools/bridge.c -o libp30.so
+```
+5. copy libs to target device at /usr/lib/p30/vsp/
+6. check vendor imports on device
+```
+check_vendor_imports.sh /lib/ld-musl-aarch64.so.1 /usr/lib/p30/vsp/libomx_*.so
+``` 
+7. copy 90-vsp.rules to /etc/udev/rules.d and run:
+```
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=misc --subsystem-match=dma_heap
+```
+8. 
+```
+sudo usermod -aG video user
+```
+9. enjoy
+```
+$ vainfo 
+Trying display: wayland
+libva info: VA-API version 1.24.0
+libva info: Trying to open /usr/lib/dri/panfrost_drv_video.so
+libva info: Found init function __vaDriverInit_1_24
+libva info: va_openDriver() returns 0
+vainfo: VA-API version: 1.24 (libva 2.24.0)
+vainfo: Driver version: UNISOC UMS9230 VSP IP20 VA-API driver (libva-sprd-vsp 0.1.0)
+vainfo: Supported profile and entrypoints
+      VAProfileH264ConstrainedBaseline: VAEntrypointVLD
+      VAProfileH264ConstrainedBaseline: VAEntrypointEncSlice
+      VAProfileH264Main               : VAEntrypointVLD
+      VAProfileH264Main               : VAEntrypointEncSlice
+      VAProfileH264High               : VAEntrypointVLD
+      VAProfileHEVCMain               : VAEntrypointVLD
+      VAProfileHEVCMain               : VAEntrypointEncSlice
+      VAProfileVP8Version0_3          : VAEntrypointVLD
+      VAProfileVP9Profile0            : VAEntrypointVLD
+$ LIBVA_DRIVER_NAME=sprd_vsp mpv --hwdec=vaapi --vo=gpu --gpu-dumb-mode=yes ~/Videos/Big_Buck_Bunny_1080_10s_30MB.webm
+```
+
 # p30-libva-sprd-vsp (`sprd_vsp_drv_video.so`, package `libva-sprd-vsp`)
 
 Standalone, open-source (MIT) VA-API (`libva`) hardware video decode driver for UNISOC UMS9230 (T606) VSP IP20 on mainline Linux (`/dev/sprd_vsp`), targeting Teclast P30 (P5Y6) and compatible devices.

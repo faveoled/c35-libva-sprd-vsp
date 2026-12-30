@@ -188,10 +188,17 @@ int hevc_build_vps_nal(const struct hevc_sps_params *sps,
 {
 	uint8_t rbsp[64];
 	struct hevc_bw bw;
+	uint8_t level_idc;
 	int rc;
 
 	if (!sps || !out || !out_len)
 		return -EINVAL;
+
+	/* The VPS carries its own profile_tier_level; use the same level as the
+	 * SPS.  VA-API exposes no level for decode, so fall back on the size. */
+	level_idc = sps->level_idc ? sps->level_idc :
+		    hevc_level_for_size(sps->pic_width_in_luma_samples,
+					sps->pic_height_in_luma_samples);
 
 	bw_init(&bw, rbsp, sizeof(rbsp));
 
@@ -204,7 +211,7 @@ int hevc_build_vps_nal(const struct hevc_sps_params *sps,
 	    (rc = bw_put(&bw, sps->max_sub_layers_minus1 & 0x7U, 3)) < 0 ||
 	    (rc = bw_put(&bw, 1, 1)) < 0 ||
 	    (rc = bw_put(&bw, 0xffff, 16)) < 0 ||
-	    (rc = write_ptl(&bw, sps->level_idc)) < 0)
+	    (rc = write_ptl(&bw, level_idc)) < 0)
 		return rc;
 
 	/* vps_sub_layer_ordering_info_present_flag=1 (only layer 0 exists) */

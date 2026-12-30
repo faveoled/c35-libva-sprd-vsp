@@ -66,7 +66,10 @@ _Static_assert(sizeof(struct vpu_iommu_map_data) == 32,
 #define VSP_BACKING_SIZE_HEVC   (4U << 20)
 #define VSP_BACKING_SIZE_VP8    (1U << 20)
 #define VSP_BACKING_SIZE_VP9    (4U << 20)
-#define VSP_VP9_INTERNAL_REFS   3U
+/* The 64-bit C35 VP9 lib wants 0 here; the P30 build used 3. Non-zero values
+ * make `write_glb_reg` set a different 0x61201020 mode and the VSP faults
+ * (irq status 0x5044).  P30_VP9_REFS overrides for a sweep. */
+#define VSP_VP9_INTERNAL_REFS   0U
 #define VSP_SENTINEL_SIZE       256U
 #define VSP_MAX_PICTURE_SLOTS   64
 #define VSP_MAX_MV_SEGMENTS     8
@@ -88,10 +91,9 @@ typedef void (*fn_dec_release_ref)(void *handle);
 /* H.264: (handle, y_virt, y_iova, token, frame_id, fd) */
 typedef void (*fn_set_cur_rec_pic_h264)(void *handle, void *y_virt, void *y_iova,
 					void *token, uint32_t frame_id, int fd);
-/* HEVC: (handle, y_virt, y_iova, reserved, token, frame_id, fd) */
+/* HEVC: (handle, y_virt, y_iova, token, frame_id, fd) - same as H.264 */
 typedef void (*fn_set_cur_rec_pic_h265)(void *handle, void *y_virt, void *y_iova,
-					void *reserved, void *token,
-					uint32_t frame_id, int fd);
+					void *token, uint32_t frame_id, int fd);
 /* VP8: (handle, y_virt, y_iova, token, frame_id) */
 typedef void (*fn_set_cur_rec_pic_vp8)(void *handle, void *y_virt, void *y_iova,
 				       void *token, uint32_t frame_id);
@@ -1142,7 +1144,11 @@ static int decode_single_nal(struct vsp_hw_session *s,
 			 * capacity and reads +0xa0 as the caller's slice type.
 			 * 3 is the IDR value; +0xa1 must stay zero or slice
 			 * parsing is skipped (see hevc_smoke.py). */
+			/* Input flags needed by this build's H265DecDecode. */
 			put_le32(inp + 0xbc, (uint32_t)s->bitstream.size);
+			put_le32(inp + 0x18, 1);
+			put_le32(inp + 0x20, 1);
+			put_le32(inp + 0x28, 1);
 			inp[0xa0] = (nal_type == 19U || nal_type == 20U) ? 3U : 0U;
 			inp[0xa1] = 0;
 			inp[0xa2] = 0;
@@ -1152,13 +1158,14 @@ static int decode_single_nal(struct vsp_hw_session *s,
 		}
 
 		if (s->codec == VSP_HW_CODEC_HEVC) {
+			/* C35 build takes the same 6-argument layout as H.264:
+			 * (handle, y_virt, y_iova, token, frame_id, fd). */
 			s->set_pic_h265(s->handle,
 					slot->virt,
 					(void *)(uintptr_t)slot->iova,
-					NULL,
 					slot->virt,
 					frame_id,
-					0);
+					slot->dup_fd);
 		} else {
 			s->set_pic_h264(s->handle,
 					slot->virt,
@@ -1236,8 +1243,17 @@ static int decode_whole_frame(struct vsp_hw_session *s,
 		put_le32(inp + 0x10, (uint32_t)len);
 
 		if (s->codec == VSP_HW_CODEC_VP9) {
-			/* Matches src/vsp/vp9_smoke.py: +0x18=0, +0xa8=3 refs, +0xac=cap */
-			put_le32(inp + 0x18, 0);
+			/* +0x18 flushes the decoder DPB (VP9DecDecode:
+			 * `if (*(int *)(param_2 + 3) != 0) flush_dpb()`).
+			 * Only on the first frame - flushing on every frame
+			 * drops the references and inter frames fail with rc=-1. */
+			put_le32(inp + 0x18, frame_id == 1 ? 1U : 0U);
+			/* 32-bit MMDecInput has +0x20 = 1 as well (dump from the
+			 * stock Codec2 stack); 64-bit layout shifts it to +0x28. */
+			put_le32(inp + 0x20, 1);
+			put_le32(inp + 0x28, 1);
+			/* Number of internal reference frames; must be 0 on this build
+			 * (see VSP_VP9_INTERNAL_REFS). */
 			inp[0xa8] = (uint8_t)VSP_VP9_INTERNAL_REFS;
 			inp[0xa9] = 0;
 			inp[0xaa] = 0;
@@ -1248,7 +1264,7 @@ static int decode_whole_frame(struct vsp_hw_session *s,
 				       (void *)(uintptr_t)slot->iova,
 				       slot->virt,
 				       frame_id,
-				       0);
+				       slot->dup_fd);
 		} else {
 			/* VP8: matches src/vsp/vp8_smoke.py */
 			s->set_pic_vp8(s->handle,
@@ -1290,6 +1306,8 @@ static int decode_whole_frame(struct vsp_hw_session *s,
 				    frame_id, len, rc, s->callback_errors);
 			return -EIO;
 		}
+
+
 		return 0;
 	}
 
